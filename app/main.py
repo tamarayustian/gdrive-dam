@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
+from app.api.entities import router as entities_router
 from app.api.search import router as search_router
 from app.api.tags import router as tags_router
 from app.config import get_settings
@@ -36,6 +37,7 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(search_router)
 app.include_router(tags_router)
+app.include_router(entities_router)
 
 
 @app.get("/healthz")

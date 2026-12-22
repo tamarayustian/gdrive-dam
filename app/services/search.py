@@ -30,6 +30,7 @@ from app.models import (
     AutoAnnotation,
     DriveItem,
     DriveItemStatus,
+    EntityAlias,
     EntityKind,
     EntityStatus,
     FaceCluster,
@@ -197,6 +198,85 @@ def _resolve_requested_entities(
         and canonical.kind == kind.value
         and canonical.id in targets
     }
+
+
+def _entity_text_match_ids(
+    db: Session, q_lower: str, query_tokens: set[str]
+) -> set[uuid.UUID]:
+    """Return all entity ids (canonical and merged sources) whose active
+    canonical name or accumulated alias matches free-text query terms.
+
+    Only active canonical entities and their aliases are considered; merged
+    source names are treated as aliases so old names remain searchable. Face
+    clusters only contribute when confirmed via the SQL condition below.
+    """
+    by_id, resolved = _load_entity_maps(db)
+    if not by_id:
+        return set()
+    aliases_by_canonical: dict[uuid.UUID, set[str]] = defaultdict(set)
+    for row in db.scalars(select(EntityAlias)).all():
+        canonical = resolved.get(row.entity_id)
+        if canonical is not None:
+            aliases_by_canonical[canonical.id].add(row.alias)
+    terms_by_canonical: dict[uuid.UUID, set[str]] = defaultdict(set)
+    for entity_id, canonical in resolved.items():
+        if canonical is None:
+            continue
+        entity = by_id.get(entity_id)
+        if entity is not None and entity.name.strip():
+            terms_by_canonical[canonical.id].add(entity.name)
+        terms_by_canonical[canonical.id].update(
+            aliases_by_canonical.get(canonical.id, set())
+        )
+    matching_canonical_ids = {
+        canonical_id
+        for canonical_id, terms in terms_by_canonical.items()
+        if any(
+            _tag_matches_query(term, q_lower, query_tokens) for term in terms
+        )
+    }
+    if not matching_canonical_ids:
+        return set()
+    return {
+        entity_id
+        for entity_id, canonical in resolved.items()
+        if canonical is not None and canonical.id in matching_canonical_ids
+    }
+
+
+def _entity_text_match_condition(matching_entity_ids: set[uuid.UUID]):
+    ids = list(matching_entity_ids)
+    tag_match = exists(
+        select(ItemTag.id)
+        .where(
+            ItemTag.item_id == DriveItem.id,
+            ItemTag.kind.in_(
+                [
+                    ItemTagKind.person.value,
+                    ItemTagKind.speaker.value,
+                    ItemTagKind.ministry_group.value,
+                ]
+            ),
+            ItemTag.entity_id.in_(ids),
+        )
+        .correlate(DriveItem)
+    )
+    cluster_match = exists(
+        select(FaceClusterMember.observation_id)
+        .select_from(FaceClusterMember)
+        .join(
+            FaceObservation,
+            FaceObservation.id == FaceClusterMember.observation_id,
+        )
+        .join(FaceCluster, FaceCluster.id == FaceClusterMember.cluster_id)
+        .where(
+            FaceObservation.item_id == DriveItem.id,
+            FaceCluster.status == FaceClusterStatus.confirmed.value,
+            FaceCluster.entity_id.in_(ids),
+        )
+        .correlate(DriveItem)
+    )
+    return or_(tag_match, cluster_match)
 
 
 def _entity_filter_condition(
@@ -425,6 +505,12 @@ class SearchService:
         q_lower = q_text.lower()
         query_vector = _query_embedding(self.analyzer, q_text)
         query_tokens = set(_tokenize(q_lower))
+        entity_match_ids = _entity_text_match_ids(self.db, q_lower, query_tokens)
+        entity_match_condition = (
+            _entity_text_match_condition(entity_match_ids)
+            if entity_match_ids
+            else None
+        )
 
         regconfig = literal_column("'simple'")
         ann_tsv = func.to_tsvector(regconfig, AutoAnnotation.description)
@@ -501,17 +587,23 @@ class SearchService:
         tag_lex = func.coalesce(tag_lex_sq, 0.0)
         ann_sim = func.greatest(func.coalesce(ann_sim_sq, 0.0), 0.0)
         visual_sim = func.greatest(func.coalesce(visual_sim_expr, 0.0), 0.0)
-        lexical_score = func.greatest(ann_lex, tag_lex)
-        semantic_score = func.greatest(ann_sim, visual_sim)
-        score_expr = (
-            SEMANTIC_WEIGHT * semantic_score + LEXICAL_WEIGHT * lexical_score
-        )
-        match_condition = or_(
+        match_conditions = [
             ann_lex > 0.0,
             tag_lex > 0.0,
             ann_sim >= SEMANTIC_MIN_SIMILARITY,
             visual_sim >= SEMANTIC_MIN_SIMILARITY,
+        ]
+        if entity_match_condition is not None:
+            entity_lex = case((entity_match_condition, 0.9), else_=0.0)
+            lexical_score = func.greatest(ann_lex, tag_lex, entity_lex)
+            match_conditions.append(entity_lex > 0.0)
+        else:
+            lexical_score = func.greatest(ann_lex, tag_lex)
+        semantic_score = func.greatest(ann_sim, visual_sim)
+        score_expr = (
+            SEMANTIC_WEIGHT * semantic_score + LEXICAL_WEIGHT * lexical_score
         )
+        match_condition = or_(*match_conditions)
 
         ranked = (
             select(
