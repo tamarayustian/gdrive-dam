@@ -189,3 +189,171 @@ export interface UserUpdatePayload {
   role?: Role;
   status?: "active" | "disabled";
 }
+
+export interface FaceObservation {
+  id: string;
+  item_id: string;
+  frame_time_s: number | null;
+  bbox: number[] | null;
+  det_score: number | null;
+  model: string | null;
+}
+
+export interface FaceCluster {
+  id: string;
+  status: string;
+  entity_id: string | null;
+  entity_name: string | null;
+  face_count: number;
+  item_count: number;
+  observations: FaceObservation[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface EntityMutationResponse {
+  entity: Entity;
+  change_event_id: string;
+}
+
+export interface HistoryActor {
+  id: string;
+  display_name: string | null;
+  email: string | null;
+  role: string | null;
+}
+
+export interface HistoryEvent {
+  id: string;
+  scope: string;
+  action_type: string;
+  action: string;
+  actor: HistoryActor;
+  actor_id: string;
+  targets: string[];
+  payload: Record<string, unknown>;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  undo_of_id: string | null;
+  undone_by_id: string | null;
+  undone: boolean;
+  undoable: boolean;
+  can_undo: boolean;
+  created_at: string | null;
+}
+
+export interface HistoryResponse {
+  events: HistoryEvent[];
+  total: number;
+  page: number;
+  per_page: number;
+  has_more: boolean;
+}
+
+export interface LinkSummary {
+  id: string;
+  title: string;
+  public_url: string;
+  item_count: number;
+  status: string;
+  download_enabled: boolean;
+  created_by: string | null;
+  created_at: string | null;
+  updated_by: string | null;
+  updated_at: string | null;
+  last_change_note: string | null;
+}
+
+export interface LinkSnapshotItem {
+  id: string;
+  name: string;
+  mime: string;
+  media_type: string;
+  status: string;
+  capture_time: string | null;
+}
+
+export interface LinkDetail extends LinkSummary {
+  items: LinkSnapshotItem[];
+}
+
+export interface LinkCreatePayload {
+  title: string;
+  item_ids: string[];
+  note?: string;
+}
+
+export interface LinkUpdatePayload {
+  title?: string;
+  download_enabled?: boolean;
+  note?: string;
+}
+
+export interface LinkSelectionPayload {
+  item_ids: string[];
+  note?: string;
+}
+
+export interface LinkActionPayload {
+  note?: string;
+}
+
+export interface PublicItem {
+  id: string;
+  name: string;
+  mime: string;
+  media_type: string;
+  capture_time: string | null;
+  duration_s: number | null;
+  thumbnail_url: string;
+  stream_url: string;
+  download_url: string | null;
+  tags: ItemTag[];
+  people: string[];
+  speakers: string[];
+  groups: string[];
+  events: string[];
+  score?: number;
+  matched_description?: string | null;
+  matched_frame_time_s?: number | null;
+  matched_tags?: string[];
+}
+
+export interface PublicItemDetail extends PublicItem {
+  size_bytes: number | null;
+  capture_time_source: string | null;
+  created_time: string | null;
+  modified_time: string | null;
+  indexed_at: string | null;
+  annotations: AutoAnnotation[];
+  faces: ItemFace[];
+  artifacts: MediaArtifact[];
+}
+
+export interface PublicLinkPage {
+  title: string;
+  download_enabled: boolean;
+  total: number;
+  page: number;
+  per_page: number;
+  has_more: boolean;
+  items: PublicItem[];
+}
+
+export interface PublicSearchResponse {
+  items: PublicItem[];
+  total: number;
+  page: number;
+  per_page: number;
+  has_more?: boolean;
+}
+
+export interface PublicSearchRequest {
+  q?: string;
+  media_type?: MediaType;
+  event_tags?: string[];
+  date_from?: string;
+  date_to?: string;
+  page?: number;
+  per_page?: number;
+}

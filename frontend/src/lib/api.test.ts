@@ -157,6 +157,63 @@ describe("apiFetch", () => {
     await expect(apiFetch("/api/empty")).resolves.toBeUndefined();
   });
 
+  it("preserves UndoConflict blocking details on ApiError", async () => {
+    setCsrfToken("csrf-123");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          detail: {
+            code: "undo_conflict",
+            message: "Cannot undo because later changes depend on the same targets",
+            blocking_change_ids: ["change-2"],
+            conflicts: [{ change_id: "change-2", reason: "Later change overlaps" }],
+          },
+        },
+        409,
+      ),
+    );
+    try {
+      await apiFetch("/api/history/change-1/undo", { method: "POST", body: {} });
+      throw new Error("expected undo conflict");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      const apiError = error as ApiError;
+      expect(apiError.status).toBe(409);
+      expect(apiError.code).toBe("undo_conflict");
+      expect(apiError.detail.blocking_change_ids).toEqual(["change-2"]);
+      expect(apiError.detail.conflicts).toEqual([
+        { change_id: "change-2", reason: "Later change overlaps" },
+      ]);
+    }
+  });
+
+  it("public client calls omit session credentials and never load CSRF", async () => {
+    clearCsrfToken();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ items: [], total: 0, page: 1, per_page: 48 }),
+    );
+
+    const { searchPublicLink, getPublicLink } = await import("./api");
+    await searchPublicLink("tok-123", { q: "baptism", page: 1, per_page: 48 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/public/links/tok-123/search");
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("omit");
+    expect(new Headers(init.headers).get("X-CSRF-Token")).toBeNull();
+    expect(JSON.parse(init.body)).toEqual({ q: "baptism", page: 1, per_page: 48 });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ title: "Shared", download_enabled: false, items: [] }),
+    );
+    await getPublicLink("tok-123", 1, 48);
+    const [getUrl, getInit] = fetchMock.mock.calls[1];
+    expect(getUrl).toBe("/api/public/links/tok-123?page=1&per_page=48");
+    expect(getInit.credentials).toBe("omit");
+    expect(new Headers(getInit.headers).get("X-CSRF-Token")).toBeNull();
+  });
+
   it("propagates abort errors unchanged instead of wrapping them as network_error", async () => {
     const controller = new AbortController();
     const abortError = Object.assign(new Error("The operation was aborted."), {

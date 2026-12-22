@@ -125,6 +125,37 @@ def spa_admin_users() -> Response:
     return _frontend_index_response()
 
 
+@app.get("/people", include_in_schema=False)
+def spa_people() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/entities", include_in_schema=False)
+def spa_entities() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/history", include_in_schema=False)
+def spa_history() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/links", include_in_schema=False)
+def spa_links() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/links/new", include_in_schema=False)
+def spa_link_new() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/links/{link_id}", include_in_schema=False)
+def spa_link_detail(link_id: str) -> Response:
+    _ = link_id
+    return _frontend_index_response()
+
+
 @app.get("/s/{token:path}", include_in_schema=False)
 def spa_public_link(token: str) -> Response:
     _ = token

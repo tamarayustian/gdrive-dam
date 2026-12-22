@@ -1,12 +1,17 @@
 import { useAuth } from "../auth/AuthContext";
 import { initials, roleLabel } from "../lib/format";
-import { Link } from "../lib/router";
+import { Link, normalizePath, usePath } from "../lib/router";
 
 export function AppHeader() {
   const auth = useAuth();
   const { user, role, capabilities, logout, signingOut, logoutError } = auth;
+  const path = normalizePath(usePath());
+  const canUseLibrary = capabilities?.use_library === true;
+  const canManageLinks = capabilities?.manage_links === true;
   const canManageUsers =
     (role === "maintainer" || role === "leader") && capabilities?.manage_allowlist === true;
+  const navClass = (to: string, exact = false) =>
+    `nav-btn${(exact ? path === to : path === to || path.startsWith(`${to}/`)) ? " is-active" : ""}`;
 
   return (
     <>
@@ -26,11 +31,29 @@ export function AppHeader() {
           </Link>
 
           <nav className="app-nav" aria-label="Primary">
-            <Link to="/" className="nav-btn">
+            <Link to="/" className={navClass("/", true)}>
               Library
             </Link>
+            {canUseLibrary ? (
+              <>
+                <Link to="/people" className={navClass("/people")}>
+                  People
+                </Link>
+                <Link to="/entities" className={navClass("/entities")}>
+                  Entities
+                </Link>
+                <Link to="/history" className={navClass("/history")}>
+                  History
+                </Link>
+              </>
+            ) : null}
+            {canManageLinks ? (
+              <Link to="/links" className={navClass("/links")}>
+                Links
+              </Link>
+            ) : null}
             {canManageUsers ? (
-              <Link to="/admin/users" className="nav-btn">
+              <Link to="/admin/users" className={navClass("/admin/users")}>
                 Users &amp; access
               </Link>
             ) : null}

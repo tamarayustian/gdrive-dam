@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ApiError } from "./lib/api";
-import { makeAdminUser, makeItem, makeMe } from "./test/fixtures";
+import { makeAdminUser, makeItem, makeMe, makePublicItem } from "./test/fixtures";
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -14,6 +14,26 @@ const mocks = vi.hoisted(() => ({
     listUsers: vi.fn(),
     createUser: vi.fn(),
     updateUser: vi.fn(),
+    listFaceClusters: vi.fn(),
+    confirmCluster: vi.fn(),
+    assignCluster: vi.fn(),
+    ignoreCluster: vi.fn(),
+    splitCluster: vi.fn(),
+    createEntity: vi.fn(),
+    renameEntity: vi.fn(),
+    mergeEntities: vi.fn(),
+    getHistory: vi.fn(),
+    undoChange: vi.fn(),
+    listLinks: vi.fn(),
+    getLink: vi.fn(),
+    createLink: vi.fn(),
+    updateLink: vi.fn(),
+    replaceLinkSelection: vi.fn(),
+    disableLink: vi.fn(),
+    enableLink: vi.fn(),
+    getPublicLink: vi.fn(),
+    searchPublicLink: vi.fn(),
+    getPublicItem: vi.fn(),
   },
   apiFetch: vi.fn(),
 }));
@@ -137,13 +157,74 @@ describe("App auth and route guards", () => {
   });
 
   it("shows a safe fallback for unknown paths without library or admin calls", async () => {
-    window.history.replaceState(null, "", "/s/not-yet-implemented");
+    window.history.replaceState(null, "", "/unknown/not-a-route");
     mocks.apiFetch.mockResolvedValue(makeMe("maintainer"));
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: /Page not found/i })).toBeInTheDocument();
     expect(mocks.api.search).not.toHaveBeenCalled();
     expect(mocks.api.listUsers).not.toHaveBeenCalled();
+  });
+
+  it("shows library navigation for regular members, hides Links and blocks /links without API calls", async () => {
+    window.history.replaceState(null, "", "/links");
+    mocks.apiFetch.mockResolvedValue(makeMe("regular_member"));
+    render(<App />);
+
+    expect(await screen.findByText(/Access restricted/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "People" })).toHaveAttribute("href", "/people");
+    expect(screen.getByRole("link", { name: "Entities" })).toHaveAttribute("href", "/entities");
+    expect(screen.getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
+    expect(screen.queryByRole("link", { name: "Links" })).toBeNull();
+    expect(mocks.api.listLinks).not.toHaveBeenCalled();
+    expect(mocks.api.search).not.toHaveBeenCalled();
+  });
+
+  it("shows Links navigation and People mapping actions for a team member", async () => {
+    window.history.replaceState(null, "", "/people");
+    mocks.apiFetch.mockResolvedValue(makeMe("team_member"));
+    mocks.api.listFaceClusters.mockResolvedValue({ clusters: [] });
+    mocks.api.listEntities.mockResolvedValue({ entities: [] });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "People" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Links" })).toHaveAttribute("href", "/links");
+    expect(mocks.api.listFaceClusters).toHaveBeenCalled();
+    expect(mocks.api.listLinks).not.toHaveBeenCalled();
+  });
+
+  it("renders /s/:token as the public viewer without auth calls or shell", async () => {
+    window.history.replaceState(null, "", "/s/tok-public-route");
+    mocks.api.getPublicLink.mockResolvedValue({
+      title: "Shared Retreat",
+      download_enabled: false,
+      total: 1,
+      page: 1,
+      per_page: 48,
+      has_more: false,
+      items: [makePublicItem("item-a", "Shared photo", "tok-public-route", { download_url: null })],
+    });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Shared Retreat" })).toBeInTheDocument();
+    expect(screen.getByText("Shared photo")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Sign out/i })).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Sign in/i })).toBeNull();
+    expect(document.querySelector(".app-header")).toBeNull();
+    expect(mocks.apiFetch).not.toHaveBeenCalled();
+    expect(mocks.api.search).not.toHaveBeenCalled();
+  });
+
+  it("renders the public unavailable state on the public route without redirecting to login", async () => {
+    window.history.replaceState(null, "", "/s/bad-token");
+    mocks.api.getPublicLink.mockRejectedValue(
+      new ApiError("The requested item was not found.", 404, "link_unavailable"),
+    );
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "This gallery is unavailable" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/s/bad-token");
+    expect(mocks.apiFetch).not.toHaveBeenCalled();
   });
 
   it("signs out with a POST and returns to the login screen", async () => {

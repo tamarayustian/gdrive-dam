@@ -4,8 +4,21 @@ import type {
   BulkTagsResponse,
   Entity,
   EntityKind,
+  EntityMutationResponse,
+  FaceCluster,
+  HistoryResponse,
   ItemDetail,
+  LinkActionPayload,
+  LinkCreatePayload,
+  LinkDetail,
+  LinkSelectionPayload,
+  LinkSummary,
+  LinkUpdatePayload,
   Me,
+  PublicItemDetail,
+  PublicLinkPage,
+  PublicSearchRequest,
+  PublicSearchResponse,
   SearchRequest,
   SearchResponse,
   TagFacet,
@@ -18,12 +31,19 @@ export const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS", "TRACE"]);
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly detail: Record<string, unknown>;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    detail: Record<string, unknown> = {},
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -116,6 +136,18 @@ function extractErrorFields(
   return { ...(code ? { code } : {}), ...(message ? { message } : {}) };
 }
 
+function extractDetailRecord(payload: unknown): Record<string, unknown> {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return {};
+  }
+  const root = payload as Record<string, unknown>;
+  const detail = "detail" in root ? root.detail : root;
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    return detail as Record<string, unknown>;
+  }
+  return {};
+}
+
 async function toApiError(response: Response): Promise<ApiError> {
   let payload: unknown = null;
   try {
@@ -133,7 +165,12 @@ async function toApiError(response: Response): Promise<ApiError> {
   const fields = extractErrorFields(payload) ?? {};
   const code = fields.code || `http_${response.status}`;
   const message = fields.message || defaultErrorMessage(response.status);
-  return new ApiError(message, response.status, code);
+  return new ApiError(
+    message,
+    response.status,
+    code,
+    extractDetailRecord(payload),
+  );
 }
 
 async function loadCsrfToken(): Promise<string | null> {
@@ -165,9 +202,15 @@ async function loadCsrfToken(): Promise<string | null> {
   return csrfRequest;
 }
 
-export async function apiFetch<T = unknown>(
+interface FetchSemantics {
+  csrf: boolean;
+  credentials: RequestCredentials;
+}
+
+async function performFetch<T>(
   path: string,
-  init: ApiRequestInit = {},
+  init: ApiRequestInit,
+  semantics: FetchSemantics,
 ): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -190,7 +233,7 @@ export async function apiFetch<T = unknown>(
     }
   }
 
-  if (!SAFE_METHODS.has(method)) {
+  if (semantics.csrf && !SAFE_METHODS.has(method)) {
     const token = csrfToken ?? (await loadCsrfToken());
     if (token) headers.set("X-CSRF-Token", token);
   }
@@ -205,7 +248,7 @@ export async function apiFetch<T = unknown>(
       method,
       headers,
       body,
-      credentials: "same-origin",
+      credentials: semantics.credentials,
     });
   } catch (caught) {
     if (init.signal?.aborted === true || isAbortError(caught)) {
@@ -244,7 +287,27 @@ export async function apiFetch<T = unknown>(
   }
 }
 
-function buildQuery(params: Record<string, string | boolean | undefined>): string {
+export function apiFetch<T = unknown>(
+  path: string,
+  init: ApiRequestInit = {},
+): Promise<T> {
+  return performFetch<T>(path, init, {
+    csrf: true,
+    credentials: "same-origin",
+  });
+}
+
+function publicFetch<T = unknown>(
+  path: string,
+  init: ApiRequestInit = {},
+): Promise<T> {
+  return performFetch<T>(path, init, {
+    csrf: false,
+    credentials: "omit",
+  });
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === "") continue;
@@ -325,6 +388,230 @@ export function updateUser(
   });
 }
 
+export function listFaceClusters(
+  status = "all",
+  signal?: AbortSignal,
+): Promise<{ clusters: FaceCluster[] }> {
+  return apiFetch<{ clusters: FaceCluster[] }>(
+    `/api/people/clusters${buildQuery({ status })}`,
+    { signal },
+  );
+}
+
+export function confirmCluster(
+  clusterId: string,
+  payload: { new_name: string } | { existing_entity_id: string },
+): Promise<{ cluster: FaceCluster; entity: Entity | null; change_event_id: string }> {
+  return apiFetch(`/api/people/clusters/${encodeURIComponent(clusterId)}/confirm`, {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function assignCluster(
+  clusterId: string,
+  existingEntityId: string,
+): Promise<{ cluster: FaceCluster; entity: Entity | null; change_event_id: string }> {
+  return apiFetch(`/api/people/clusters/${encodeURIComponent(clusterId)}/assign`, {
+    method: "POST",
+    body: { existing_entity_id: existingEntityId },
+  });
+}
+
+export function ignoreCluster(
+  clusterId: string,
+): Promise<{ cluster: FaceCluster; change_event_id: string }> {
+  return apiFetch(`/api/people/clusters/${encodeURIComponent(clusterId)}/ignore`, {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function splitCluster(
+  clusterId: string,
+  observationIds: string[],
+): Promise<{
+  cluster: FaceCluster;
+  new_cluster: FaceCluster;
+  entity: Entity | null;
+  moved_observation_ids: string[];
+  change_event_id: string;
+}> {
+  return apiFetch(`/api/people/clusters/${encodeURIComponent(clusterId)}/split`, {
+    method: "POST",
+    body: { observation_ids: observationIds },
+  });
+}
+
+export function createEntity(
+  kind: EntityKind,
+  name: string,
+): Promise<EntityMutationResponse> {
+  return apiFetch<EntityMutationResponse>("/api/entities", {
+    method: "POST",
+    body: { kind, name },
+  });
+}
+
+export function renameEntity(
+  id: string,
+  name: string,
+): Promise<EntityMutationResponse> {
+  return apiFetch<EntityMutationResponse>(
+    `/api/entities/${encodeURIComponent(id)}/rename`,
+    { method: "POST", body: { name } },
+  );
+}
+
+export function mergeEntities(
+  sourceId: string,
+  targetId: string,
+): Promise<{
+  entity: Entity;
+  source_id: string | null;
+  source: Entity | null;
+  change_event_id: string;
+}> {
+  return apiFetch("/api/entities/merge", {
+    method: "POST",
+    body: { source_id: sourceId, target_id: targetId },
+  });
+}
+
+export function getHistory(
+  page = 1,
+  perPage = 48,
+  signal?: AbortSignal,
+): Promise<HistoryResponse> {
+  return apiFetch<HistoryResponse>(
+    `/api/history${buildQuery({ page, per_page: perPage })}`,
+    { signal },
+  );
+}
+
+export function undoChange(
+  changeId: string,
+): Promise<{
+  change_event_id: string;
+  new_event_id: string;
+  compensating_event_id: string;
+  undone_change_event_id: string | null;
+  undo_of_id: string | null;
+}> {
+  return apiFetch(`/api/history/${encodeURIComponent(changeId)}/undo`, {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function listLinks(signal?: AbortSignal): Promise<{ links: LinkSummary[] }> {
+  return apiFetch<{ links: LinkSummary[] }>("/api/links", { signal });
+}
+
+export function getLink(id: string, signal?: AbortSignal): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>(`/api/links/${encodeURIComponent(id)}`, { signal });
+}
+
+export function createLink(payload: LinkCreatePayload): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>("/api/links", {
+    method: "POST",
+    body: {
+      title: payload.title,
+      item_ids: payload.item_ids,
+      ...(payload.note !== undefined ? { note: payload.note } : {}),
+    },
+  });
+}
+
+export function updateLink(
+  id: string,
+  payload: LinkUpdatePayload,
+): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>(`/api/links/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function replaceLinkSelection(
+  id: string,
+  payload: LinkSelectionPayload,
+): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>(`/api/links/${encodeURIComponent(id)}/selection`, {
+    method: "POST",
+    body: {
+      item_ids: payload.item_ids,
+      ...(payload.note !== undefined ? { note: payload.note } : {}),
+    },
+  });
+}
+
+export function disableLink(
+  id: string,
+  payload: LinkActionPayload = {},
+): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>(`/api/links/${encodeURIComponent(id)}/disable`, {
+    method: "POST",
+    body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function enableLink(
+  id: string,
+  payload: LinkActionPayload = {},
+): Promise<LinkDetail> {
+  return apiFetch<LinkDetail>(`/api/links/${encodeURIComponent(id)}/enable`, {
+    method: "POST",
+    body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function getPublicLink(
+  token: string,
+  page = 1,
+  perPage = 48,
+  signal?: AbortSignal,
+): Promise<PublicLinkPage> {
+  return publicFetch<PublicLinkPage>(
+    `/api/public/links/${encodeURIComponent(token)}${buildQuery({
+      page,
+      per_page: perPage,
+    })}`,
+    { signal },
+  );
+}
+
+export function searchPublicLink(
+  token: string,
+  payload: PublicSearchRequest,
+  signal?: AbortSignal,
+): Promise<PublicSearchResponse> {
+  const safePayload: Record<string, unknown> = {
+    page: payload.page ?? 1,
+    per_page: payload.per_page ?? 48,
+  };
+  if (payload.q !== undefined && payload.q.trim()) safePayload.q = payload.q.trim();
+  if (payload.media_type) safePayload.media_type = payload.media_type;
+  if (payload.event_tags?.length) safePayload.event_tags = payload.event_tags;
+  if (payload.date_from) safePayload.date_from = payload.date_from;
+  if (payload.date_to) safePayload.date_to = payload.date_to;
+  return publicFetch<PublicSearchResponse>(
+    `/api/public/links/${encodeURIComponent(token)}/search`,
+    { method: "POST", body: safePayload, signal },
+  );
+}
+
+export function getPublicItem(
+  token: string,
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<PublicItemDetail> {
+  return publicFetch<PublicItemDetail>(
+    `/api/public/links/${encodeURIComponent(token)}/items/${encodeURIComponent(itemId)}`,
+    { signal },
+  );
+}
+
 export const api = {
   search,
   getItem,
@@ -334,4 +621,24 @@ export const api = {
   listUsers,
   createUser,
   updateUser,
+  listFaceClusters,
+  confirmCluster,
+  assignCluster,
+  ignoreCluster,
+  splitCluster,
+  createEntity,
+  renameEntity,
+  mergeEntities,
+  getHistory,
+  undoChange,
+  listLinks,
+  getLink,
+  createLink,
+  updateLink,
+  replaceLinkSelection,
+  disableLink,
+  enableLink,
+  getPublicLink,
+  searchPublicLink,
+  getPublicItem,
 };

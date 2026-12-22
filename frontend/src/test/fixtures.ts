@@ -2,8 +2,13 @@ import type {
   AdminUser,
   Capabilities,
   Entity,
+  FaceCluster,
+  HistoryEvent,
   ItemDetail,
+  LinkDetail,
+  LinkSummary,
   Me,
+  PublicItem,
   Role,
   SearchHit,
 } from "../lib/types";
@@ -91,6 +96,132 @@ export function makeEntity(id: string, kind: Entity["kind"], name: string): Enti
     aliases: [],
     created_at: "2026-01-01T00:00:00+00:00",
     updated_at: "2026-01-01T00:00:00+00:00",
+  };
+}
+
+export function makeFaceCluster(
+  id: string,
+  overrides: Partial<FaceCluster> = {},
+): FaceCluster {
+  return {
+    id,
+    status: "candidate",
+    entity_id: null,
+    entity_name: null,
+    face_count: 1,
+    item_count: 1,
+    observations: [
+      {
+        id: `obs-${id}`,
+        item_id: "item-a",
+        frame_time_s: 4,
+        bbox: [0.1, 0.2, 0.3, 0.4],
+        det_score: 0.95,
+        model: "fake-face",
+      },
+    ],
+    created_at: "2026-01-01T00:00:00+00:00",
+    updated_at: "2026-01-01T00:00:00+00:00",
+    ...overrides,
+  };
+}
+
+export function makeHistoryEvent(
+  id: string,
+  overrides: Partial<HistoryEvent> = {},
+): HistoryEvent {
+  return {
+    id,
+    scope: "tags",
+    action_type: "apply_tags",
+    action: "apply_tags",
+    actor: {
+      id: "user-team_member",
+      display_name: "Tess Team",
+      email: "team_member@example.org",
+      role: "team_member",
+    },
+    actor_id: "user-team_member",
+    targets: ["item-a"],
+    payload: {
+      targets: ["item-a"],
+      added: [{ kind: "event", label: "Baptism" }],
+      removed: [],
+    },
+    before: { items: {} },
+    after: { items: {} },
+    undo_of_id: null,
+    undone_by_id: null,
+    undone: false,
+    undoable: true,
+    can_undo: true,
+    created_at: "2026-04-12T09:30:00+00:00",
+    ...overrides,
+  };
+}
+
+export function makeLinkSummary(
+  id: string,
+  overrides: Partial<LinkSummary> = {},
+): LinkSummary {
+  return {
+    id,
+    title: "Winter Retreat",
+    public_url: "/s/token-abc",
+    item_count: 2,
+    status: "active",
+    download_enabled: true,
+    created_by: "user-team_member",
+    created_at: "2026-04-12T09:30:00+00:00",
+    updated_by: "user-team_member",
+    updated_at: "2026-04-13T10:15:00+00:00",
+    last_change_note: "Initial share",
+    ...overrides,
+  };
+}
+
+export function makeLinkDetail(
+  id: string,
+  overrides: Partial<LinkDetail> = {},
+): LinkDetail {
+  const { items = [
+    {
+      id: "item-a",
+      name: "Item A",
+      mime: "image/jpeg",
+      media_type: "photo",
+      status: "ready",
+      capture_time: "2026-04-12T09:30:00+00:00",
+    },
+  ], ...summary } = overrides;
+  return {
+    ...makeLinkSummary(id, summary),
+    items,
+  };
+}
+
+export function makePublicItem(
+  id: string,
+  name: string,
+  token = "tok-abc",
+  overrides: Partial<PublicItem> = {},
+): PublicItem {
+  return {
+    id,
+    name,
+    mime: "image/jpeg",
+    media_type: "photo",
+    capture_time: "2026-04-12T09:30:00+00:00",
+    duration_s: null,
+    thumbnail_url: `/api/public/links/${token}/items/${id}/thumbnail`,
+    stream_url: `/api/public/links/${token}/items/${id}/stream`,
+    download_url: `/api/public/links/${token}/items/${id}/download`,
+    tags: [],
+    people: [],
+    speakers: [],
+    groups: [],
+    events: [],
+    ...overrides,
   };
 }
 

@@ -23,7 +23,19 @@ def test_spa_routes_are_404_when_dist_is_absent(
     client: TestClient, monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr("app.main.static_dist_dir", lambda: tmp_path / "missing")
-    for path in ("/", "/login", "/admin/users", "/s/some-token", "/assets/app.js"):
+    for path in (
+        "/",
+        "/login",
+        "/admin/users",
+        "/people",
+        "/entities",
+        "/history",
+        "/links",
+        "/links/new",
+        "/links/some-id",
+        "/s/some-token",
+        "/assets/app.js",
+    ):
         response = client.get(path)
         assert response.status_code == 404, path
     body = client.get("/").json()
@@ -37,7 +49,18 @@ def test_spa_serves_index_and_hashed_assets_when_built(
     _write_dist(dist)
     monkeypatch.setattr("app.main.static_dist_dir", lambda: dist)
 
-    for path in ("/", "/login", "/admin/users", "/s/some-token"):
+    for path in (
+        "/",
+        "/login",
+        "/admin/users",
+        "/people",
+        "/entities",
+        "/history",
+        "/links",
+        "/links/new",
+        "/links/some-id",
+        "/s/some-token",
+    ):
         response = client.get(path)
         assert response.status_code == 200, path
         assert response.headers["content-type"].startswith("text/html")
@@ -87,6 +110,10 @@ def test_spa_does_not_shadow_api_auth_health_or_docs(
     me = client.get("/api/auth/me")
     assert me.status_code == 401
     assert me.json()["detail"]["code"] == "unauthenticated"
+
+    links = client.get("/api/links")
+    assert links.status_code == 401
+    assert links.json()["detail"]["code"] == "unauthenticated"
 
     register = client.post("/api/auth/register", json={})
     assert register.status_code == 404

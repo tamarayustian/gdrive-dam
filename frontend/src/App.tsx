@@ -3,8 +3,14 @@ import { AuthProvider, useAuth } from "./auth/AuthContext";
 import { AppHeader } from "./components/AppHeader";
 import { Link, navigate, normalizePath, RouterProvider, usePath } from "./lib/router";
 import { AdminUsersPage } from "./pages/AdminUsersPage";
+import { EntitiesPage } from "./pages/EntitiesPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { LibraryPage } from "./pages/LibraryPage";
+import { LinkEditorPage } from "./pages/LinkEditorPage";
+import { LinksPage } from "./pages/LinksPage";
 import { LoginPage } from "./pages/LoginPage";
+import { PeoplePage } from "./pages/PeoplePage";
+import { PublicViewerPage } from "./pages/PublicViewerPage";
 
 function FullPageLoading() {
   return (
@@ -133,15 +139,111 @@ function AppRoutes() {
     );
   }
 
+  if (path === "/people") {
+    if (!auth.capabilities?.use_library) {
+      return (
+        <AccessDenied
+          title="Library access is not enabled."
+          message="Ask a library maintainer or leader if you need access to the archive."
+        />
+      );
+    }
+    return <PeoplePage />;
+  }
+
+  if (path === "/entities") {
+    if (!auth.capabilities?.use_library) {
+      return (
+        <AccessDenied
+          title="Library access is not enabled."
+          message="Ask a library maintainer or leader if you need access to the archive."
+        />
+      );
+    }
+    return <EntitiesPage />;
+  }
+
+  if (path === "/history") {
+    if (!auth.capabilities?.use_library) {
+      return (
+        <AccessDenied
+          title="Library access is not enabled."
+          message="Ask a library maintainer or leader if you need access to the archive."
+        />
+      );
+    }
+    return <HistoryPage />;
+  }
+
+  if (path === "/links") {
+    if (auth.capabilities?.manage_links !== true) {
+      return (
+        <AccessDenied
+          title="Audience link management is limited to team members, leaders and maintainers."
+          message="Ask a library maintainer or leader if you need to manage shared links."
+        />
+      );
+    }
+    return <LinksPage />;
+  }
+
+  const linkRoute = parseLinkRoute(path);
+  if (linkRoute) {
+    if (auth.capabilities?.manage_links !== true) {
+      return (
+        <AccessDenied
+          title="Audience link management is limited to team members, leaders and maintainers."
+          message="Ask a library maintainer or leader if you need to manage shared links."
+        />
+      );
+    }
+    return linkRoute.kind === "new" ? (
+      <LinkEditorPage />
+    ) : (
+      <LinkEditorPage linkId={linkRoute.id} />
+    );
+  }
+
   return <NotFound />;
+}
+
+function parseLinkRoute(
+  path: string,
+): { kind: "new" } | { kind: "edit"; id: string } | null {
+  if (!path.startsWith("/links/")) return null;
+  const rest = path.slice("/links/".length);
+  if (!rest || rest.includes("/")) return null;
+  if (rest === "new") return { kind: "new" };
+  try {
+    return { kind: "edit", id: decodeURIComponent(rest) };
+  } catch {
+    return { kind: "edit", id: rest };
+  }
+}
+
+function RootRoutes() {
+  const path = normalizePath(usePath());
+  if (path === "/s" || path.startsWith("/s/")) {
+    const rawToken = path.slice("/s/".length);
+    let token = rawToken;
+    try {
+      token = decodeURIComponent(rawToken);
+    } catch {
+      token = rawToken;
+    }
+    return <PublicViewerPage token={token} />;
+  }
+  return (
+    <AuthProvider>
+      <AppRoutes />
+    </AuthProvider>
+  );
 }
 
 export default function App() {
   return (
     <RouterProvider>
-      <AuthProvider>
-        <AppRoutes />
-      </AuthProvider>
+      <RootRoutes />
     </RouterProvider>
   );
 }
