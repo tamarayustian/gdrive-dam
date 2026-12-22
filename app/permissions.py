@@ -6,18 +6,14 @@ from collections.abc import Callable
 
 from fastapi import Depends, HTTPException
 
-from app.auth import get_current_user
-from app.models import Role, User, UserStatus
+from app.auth import get_current_user, is_active_user
+from app.models import Role, User
 
 RoleLike = Role | str
 
 
 def _role_value(role: RoleLike) -> str:
     return role.value if isinstance(role, Role) else role
-
-
-def _status_value(status: UserStatus | str) -> str:
-    return status.value if isinstance(status, UserStatus) else status
 
 
 def can_manage_allowlist(role: RoleLike) -> bool:
@@ -81,7 +77,7 @@ def require_capability(capability: str, user: User) -> User:
     check = CAPABILITY_CHECKS.get(capability)
     if check is None:
         raise ValueError(f"unknown capability: {capability}")
-    if _status_value(user.status) != UserStatus.active.value or not check(user.role):
+    if not is_active_user(user) or not check(user.role):
         raise HTTPException(
             status_code=403,
             detail={

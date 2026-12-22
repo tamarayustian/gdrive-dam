@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -43,6 +44,55 @@ def _status_value(status: UserStatus | str) -> str:
     return status.value if isinstance(status, UserStatus) else status
 
 
+def _prefers_html(request: Request) -> bool:
+    """Return True only when the Accept header actually prefers HTML."""
+
+    header = request.headers.get("accept", "")
+    best_html = 0.0
+    best_json = 0.0
+    wildcard = 0.0
+    for part in header.split(","):
+        tokens = [token.strip() for token in part.split(";")]
+        if not tokens or not tokens[0]:
+            continue
+        media_type = tokens[0].lower()
+        quality = 1.0
+        for parameter in tokens[1:]:
+            key, _, raw_value = parameter.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = max(0.0, min(1.0, float(raw_value.strip())))
+                except ValueError:
+                    quality = 0.0
+        if media_type in {"text/html", "application/xhtml+xml"}:
+            best_html = max(best_html, quality)
+        elif media_type == "application/json":
+            best_json = max(best_json, quality)
+        elif media_type == "*/*":
+            wildcard = max(wildcard, quality)
+    if best_html <= 0.0:
+        return False
+    return best_html > max(best_json, wildcard)
+
+
+def _callback_error(
+    request: Request,
+    status_code: int,
+    code: str,
+    message: str,
+) -> Response:
+    if _prefers_html(request):
+        query = urlencode({"error": code})
+        response: Response = RedirectResponse(
+            url=f"/login?{query}", status_code=303
+        )
+    else:
+        response = _error(status_code, code, message)
+    clear_state_cookie(response)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @router.get("/auth/google/login")
 def google_login(
     provider: AuthProvider = Depends(get_auth_provider),
@@ -70,58 +120,60 @@ def google_callback(
 ) -> Response:
     state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
     if not validate_oauth_state(state, state_cookie, settings=settings):
-        response = _error(400, "invalid_state", "Invalid or missing OAuth state")
-        clear_state_cookie(response)
-        return response
+        return _callback_error(
+            request, 400, "invalid_state", "Invalid or missing OAuth state"
+        )
     if not code:
-        response = _error(400, "missing_code", "Missing authorization code")
-        clear_state_cookie(response)
-        return response
+        return _callback_error(
+            request, 400, "missing_code", "Missing authorization code"
+        )
 
     try:
         identity = provider.exchange_code(code)
     except AuthProviderError:
-        response = _error(401, "oauth_failed", "Google sign-in could not be verified")
-        clear_state_cookie(response)
-        return response
+        return _callback_error(
+            request, 401, "oauth_failed", "Google sign-in could not be verified"
+        )
 
     email = identity.email.strip().lower()
     subject = identity.sub.strip()
     if not email or not subject:
-        response = _error(401, "oauth_failed", "Google sign-in returned incomplete identity")
-        clear_state_cookie(response)
-        return response
+        return _callback_error(
+            request,
+            401,
+            "oauth_failed",
+            "Google sign-in returned incomplete identity",
+        )
 
     user = db.scalar(select(User).where(func.lower(User.email) == email))
     if user is None:
-        response = _error(
-            403, "not_approved", "This Google account is not on the approved list"
+        return _callback_error(
+            request,
+            403,
+            "not_approved",
+            "This Google account is not on the approved list",
         )
-        clear_state_cookie(response)
-        return response
     if _status_value(user.status) != UserStatus.active.value:
-        response = _error(403, "account_disabled", "This account has been disabled")
-        clear_state_cookie(response)
-        return response
+        return _callback_error(
+            request, 403, "account_disabled", "This account has been disabled"
+        )
     if user.google_sub is None:
         existing_link = db.scalar(select(User).where(User.google_sub == subject))
         if existing_link is not None and existing_link.id != user.id:
-            response = _error(
+            return _callback_error(
+                request,
                 403,
                 "identity_conflict",
                 "This Google identity is already linked to another account",
             )
-            clear_state_cookie(response)
-            return response
         user.google_sub = subject
     elif user.google_sub != subject:
-        response = _error(
+        return _callback_error(
+            request,
             403,
             "identity_mismatch",
             "This Google identity does not match the approved account",
         )
-        clear_state_cookie(response)
-        return response
 
     user.last_login_at = utcnow()
     if not user.display_name and identity.name.strip():
@@ -130,13 +182,12 @@ def google_callback(
         db.commit()
     except IntegrityError:
         db.rollback()
-        response = _error(
+        return _callback_error(
+            request,
             403,
             "identity_conflict",
             "This Google identity is already linked to another account",
         )
-        clear_state_cookie(response)
-        return response
 
     csrf_token = secrets.token_urlsafe(32)
     response = RedirectResponse(url="/", status_code=302)

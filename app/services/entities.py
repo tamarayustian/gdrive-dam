@@ -36,6 +36,11 @@ from app.models import (
     User,
 )
 from app.permissions import require_capability
+from app.services.bbox import serialize_bbox
+from app.services.entity_tags import (
+    entity_tags_for_entity,
+    merge_and_relabel_entity_tags,
+)
 from app.services.history import record_change
 
 MASTER_MAPPING_SCOPE = ChangeScope.master_mapping.value
@@ -506,7 +511,7 @@ def cluster_payload(db: Session, cluster: FaceCluster) -> dict[str, Any]:
                 "id": str(obs.id),
                 "item_id": str(obs.item_id),
                 "frame_time_s": obs.frame_time_s,
-                "bbox": obs.bbox_json,
+                "bbox": serialize_bbox(obs.bbox_json),
                 "det_score": obs.det_score,
                 "model": obs.model,
             }
@@ -658,7 +663,10 @@ def rename_entity(
 
     old_name = entity.name
     aliases_before = _load_aliases_for_entity_ids(db, [entity.id])
-    before = _snapshot(entities=[entity], aliases=aliases_before)
+    affected_tags = entity_tags_for_entity(db, entity.id)
+    before = _snapshot(
+        entities=[entity], aliases=aliases_before, item_tags=affected_tags
+    )
     entity.name = normalized_name
     entity.updated_by_id = actor.id
     if (
@@ -667,9 +675,24 @@ def rename_entity(
         and old_name.strip().lower() != normalized_name.lower()
     ):
         _add_alias_if_available(db, entity, old_name, strict=False)
-    db.flush()
+
+    # Keep stored entity tag rows canonical so facets/filters never show stale
+    # labels; colliding duplicate rows are collapsed deterministically.
+    merge_and_relabel_entity_tags(db, affected_tags, normalized_name)
+    affected_tag_ids = [tag.id for tag in affected_tags]
+    after_tags = (
+        list(
+            db.scalars(
+                select(ItemTag).where(ItemTag.id.in_(affected_tag_ids))
+            ).all()
+        )
+        if affected_tag_ids
+        else []
+    )
     aliases_after = _load_aliases_for_entity_ids(db, [entity.id])
-    after = _snapshot(entities=[entity], aliases=aliases_after)
+    after = _snapshot(
+        entities=[entity], aliases=aliases_after, item_tags=after_tags
+    )
     event = _record_master_mapping(
         db,
         actor,

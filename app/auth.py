@@ -330,6 +330,14 @@ class SessionContext:
     csrf_token: str
 
 
+def is_active_user(user: User | None) -> bool:
+    """Central active-account check shared by auth, permissions and history."""
+    if user is None:
+        return False
+    status = user.status.value if isinstance(user.status, UserStatus) else user.status
+    return status == UserStatus.active.value
+
+
 def _check_csrf(request: Request, csrf_token: str) -> None:
     if request.method.upper() in SAFE_METHODS:
         return
@@ -385,8 +393,7 @@ def _load_session(
                 },
             )
         return None
-    status = user.status.value if isinstance(user.status, UserStatus) else user.status
-    if status != UserStatus.active.value:
+    if not is_active_user(user):
         if required:
             raise HTTPException(
                 status_code=403,

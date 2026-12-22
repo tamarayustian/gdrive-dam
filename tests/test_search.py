@@ -1056,6 +1056,7 @@ def test_item_detail_returns_safe_metadata_annotations_tags_faces_and_urls(
     confirmed_face = next(face for face in body["faces"] if face["frame_time_s"] == 2.5)
     candidate_face = next(face for face in body["faces"] if face["frame_time_s"] == 3.0)
     assert confirmed_face["confirmed_person"] == "Alice"
+    assert confirmed_face["bbox"] == [0.1, 0.2, 0.3, 0.4]
     assert candidate_face["confirmed_person"] is None
     # Candidate/unnamed faces never reveal suggested entity names or ids.
     serialized = str(body)

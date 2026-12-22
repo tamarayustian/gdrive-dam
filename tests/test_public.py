@@ -764,6 +764,7 @@ def test_public_item_detail_hides_candidate_names_embeddings_and_paths(
     confirmed_face = next(face for face in faces if face["frame_time_s"] == 2.5)
     candidate_face = next(face for face in faces if face["frame_time_s"] == 3.0)
     assert confirmed_face["confirmed_person"] == "Alice"
+    assert confirmed_face["bbox"] == [0.1, 0.2, 0.3, 0.4]
     assert candidate_face["confirmed_person"] is None
     assert "Candidate Name" not in response.text
     assert str(candidate_entity.id) not in response.text
@@ -818,6 +819,281 @@ def test_public_search_rate_limit_per_token_and_ip(
         # Disabled/invalid tokens still return uniform 404, not 429.
         assert_unavailable(
             client.post("/api/public/links/invalid/search", json={})
+        )
+    finally:
+        settings.public_search_rate_limit = old_limit
+        settings.public_search_rate_window_seconds = old_window
+
+
+def test_public_item_detail_omits_model_fields_prompt_versions_and_paths(
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    fake_analyzer: FakeAnalyzer,
+    api_analyzer: FakeAnalyzer,
+) -> None:
+    item = make_item(db_session, name="models.jpg")
+    annotation = AutoAnnotation(
+        item_id=item.id,
+        description="safe description",
+        embedding=fake_analyzer.embed_text("safe description"),
+        model="/srv/models/caption/caption.onnx",
+        prompt_version="/srv/models/prompts/caption-v9.txt",
+    )
+    db_session.add(annotation)
+    face = FaceObservation(
+        item_id=item.id,
+        frame_time_s=1.0,
+        bbox_json={"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+        det_score=0.9,
+        embedding=deterministic_vector(b"face-model-path", FACE_EMBEDDING_DIM),
+        model="/srv/models/faces/insightface.onnx",
+    )
+    db_session.add(face)
+    db_session.flush()
+    artifact = MediaArtifact(
+        item_id=item.id,
+        kind="thumbnail",
+        path="safe/relpath.jpg",
+        model_version="/srv/models/thumbnail-v7",
+    )
+    db_session.add(artifact)
+    db_session.flush()
+    link = make_link(db_session, [item.id])
+
+    response = client.get(f"/api/public/links/{link.public_token}/items/{item.id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["annotations"][0]["description"] == "safe description"
+    assert body["annotations"][0]["advisory"] is True
+    assert "model" not in body["annotations"][0]
+    assert "prompt_version" not in body["annotations"][0]
+    assert body["faces"][0]["bbox"] == [0.1, 0.2, 0.3, 0.4]
+    assert "model" not in body["faces"][0]
+    assert "model_version" not in body["artifacts"][0]
+    assert "path" not in body["artifacts"][0]
+    assert "/srv/models" not in response.text
+    assert "prompt_version" not in response.text
+    assert "model_version" not in response.text
+    assert "insightface" not in response.text
+
+    # Public gallery and public search items use the same safe payload shape.
+    gallery = client.get(f"/api/public/links/{link.public_token}")
+    assert gallery.status_code == 200
+    assert "/srv/models" not in gallery.text
+    searched = client.post(
+        f"/api/public/links/{link.public_token}/search", json={"q": "safe"}
+    )
+    assert searched.status_code == 200
+    assert "/srv/models" not in searched.text
+    assert "model" not in searched.json()["items"][0]
+
+
+def test_public_facets_are_ready_snapshot_scoped_and_search_forwards_all_filters(
+    client: TestClient,
+    db_session: Session,
+    fake_analyzer: FakeAnalyzer,
+    api_analyzer: FakeAnalyzer,
+) -> None:
+    alice = make_entity(db_session, "person", "Alice")
+    outside_person = make_entity(db_session, "person", "Outside Person")
+    candidate = make_entity(db_session, "person", "Candidate Only")
+    speaker = make_entity(db_session, "speaker", "Pastor Chan")
+    outside_speaker = make_entity(db_session, "speaker", "Outside Speaker")
+    group = make_entity(db_session, "ministry_group", "Worship Team")
+    outside_group = make_entity(db_session, "ministry_group", "Outside Group")
+
+    a = make_item(db_session, name="photo.jpg", media_type="photo")
+    b = make_item(db_session, name="clip.mp4", mime="video/mp4", media_type="video")
+    outside = make_item(db_session, name="outside.jpg")
+    a.capture_time = datetime(2024, 4, 1, 10, 0, tzinfo=timezone.utc)
+    b.capture_time = datetime(2024, 5, 15, 10, 0, tzinfo=timezone.utc)
+    outside.capture_time = datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+    db_session.flush()
+    add_annotation(db_session, a, fake_analyzer, "shared church service")
+    add_annotation(db_session, b, fake_analyzer, "shared church service")
+    add_annotation(db_session, outside, fake_analyzer, "shared church service")
+
+    add_tag(db_session, a, "person", "Alice", entity_id=alice.id)
+    add_tag(db_session, a, "speaker", "Pastor Chan", entity_id=speaker.id)
+    add_tag(db_session, a, "ministry_group", "Worship Team", entity_id=group.id)
+    add_tag(db_session, a, "event", "Public Event")
+    add_tag(db_session, b, "event", "Other Event")
+    add_tag(db_session, outside, "person", "Outside Person", entity_id=outside_person.id)
+    add_tag(db_session, outside, "speaker", "Outside Speaker", entity_id=outside_speaker.id)
+    add_tag(db_session, outside, "ministry_group", "Outside Group", entity_id=outside_group.id)
+    add_tag(db_session, outside, "event", "Secret Event")
+
+    confirmed = make_cluster(
+        db_session, status=FaceClusterStatus.confirmed.value, entity_id=alice.id
+    )
+    add_face(db_session, a, cluster=confirmed, frame_time_s=1.0)
+    candidate_cluster = make_cluster(
+        db_session,
+        status=FaceClusterStatus.candidate.value,
+        suggested_entity_id=candidate.id,
+    )
+    add_face(db_session, a, cluster=candidate_cluster, frame_time_s=2.0)
+    outside_cluster = make_cluster(
+        db_session, status=FaceClusterStatus.confirmed.value, entity_id=outside_person.id
+    )
+    add_face(db_session, outside, cluster=outside_cluster, frame_time_s=1.0)
+
+    link = make_link(db_session, [a.id, b.id])
+    token = link.public_token
+
+    gallery = client.get(f"/api/public/links/{token}", params={"page": 1, "per_page": 1})
+    assert gallery.status_code == 200
+    body = gallery.json()
+    facets = body["facets"]
+    assert facets["people"] == [
+        {"id": str(alice.id), "name": "Alice", "label": "Alice"}
+    ]
+    assert facets["speakers"] == [
+        {"id": str(speaker.id), "name": "Pastor Chan", "label": "Pastor Chan"}
+    ]
+    assert facets["ministry_groups"] == [
+        {"id": str(group.id), "name": "Worship Team", "label": "Worship Team"}
+    ]
+    assert set(facets["event_tags"]) == {"Public Event", "Other Event"}
+    serialized = gallery.text
+    for excluded in (
+        "Outside Person",
+        "Outside Speaker",
+        "Outside Group",
+        "Secret Event",
+        "Candidate Only",
+        str(outside_person.id),
+        str(outside_speaker.id),
+        str(outside_group.id),
+        str(candidate.id),
+    ):
+        assert excluded not in serialized
+    assert body["total"] == 2
+    assert body["page"] == 1 and body["per_page"] == 1
+    assert body["has_more"] is True
+    assert len(body["items"]) == 1
+
+    # Public POST search honors every SearchQuery filter, returns pagination
+    # flags, and never widens beyond the snapshot.
+    full = client.post(
+        f"/api/public/links/{token}/search",
+        json={
+            "q": "shared church service",
+            "person_ids": [str(alice.id)],
+            "speaker_ids": [str(speaker.id)],
+            "ministry_group_ids": [str(group.id)],
+            "event_tags": ["public event"],
+            "media_type": "photo",
+            "date_from": "2024-01-01T00:00:00Z",
+            "date_to": "2024-12-31T23:59:59Z",
+            "page": 1,
+            "per_page": 10,
+        },
+    )
+    assert full.status_code == 200, full.text
+    assert full.json()["total"] == 1
+    assert [item["id"] for item in full.json()["items"]] == [str(a.id)]
+    assert full.json()["page"] == 1 and full.json()["per_page"] == 10
+    assert full.json()["has_more"] is False
+
+    for payload, expected in (
+        ({"person_ids": [str(alice.id)]}, [str(a.id)]),
+        ({"speaker_ids": [str(speaker.id)]}, [str(a.id)]),
+        ({"ministry_group_ids": [str(group.id)]}, [str(a.id)]),
+        ({"event_tags": ["other event"]}, [str(b.id)]),
+        ({"media_type": "video"}, [str(b.id)]),
+        ({"date_from": "2024-05-01T00:00:00Z"}, [str(b.id)]),
+        ({"date_to": "2024-04-30T23:59:59Z"}, [str(a.id)]),
+        ({"person_ids": [str(outside_person.id)]}, []),
+        ({"event_tags": ["secret event"]}, []),
+    ):
+        response = client.post(f"/api/public/links/{token}/search", json=payload)
+        assert response.status_code == 200, (payload, response.text)
+        assert [item["id"] for item in response.json()["items"]] == expected, payload
+        assert response.json()["total"] == len(expected)
+
+    first_page = client.post(
+        f"/api/public/links/{token}/search", json={"page": 1, "per_page": 1}
+    ).json()
+    assert first_page["total"] == 2
+    assert first_page["page"] == 1 and first_page["per_page"] == 1
+    assert first_page["has_more"] is True
+    second_page = client.post(
+        f"/api/public/links/{token}/search", json={"page": 2, "per_page": 1}
+    ).json()
+    assert second_page["total"] == 2
+    assert second_page["has_more"] is False
+    assert {first_page["items"][0]["id"], second_page["items"][0]["id"]} == {
+        str(a.id),
+        str(b.id),
+    }
+
+
+def test_public_rate_limit_invalid_token_guessing_and_public_search_caps(
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    fake_analyzer: FakeAnalyzer,
+    api_analyzer: FakeAnalyzer,
+) -> None:
+    item = make_item(db_session, name="a.jpg")
+    link = make_link(db_session, [item.id])
+    token = link.public_token
+    old_limit = settings.public_search_rate_limit
+    old_window = settings.public_search_rate_window_seconds
+    settings.public_search_rate_limit = 2
+    settings.public_search_rate_window_seconds = 60
+    try:
+        # Per-IP throttling must cover guessing distinct invalid tokens.
+        invalid_tokens = ["A" * 43, "B" * 43, "C" * 43]
+        for bad in invalid_tokens[:2]:
+            response = client.post(f"/api/public/links/{bad}/search", json={})
+            assert_unavailable(response)
+        limited = client.post(
+            f"/api/public/links/{invalid_tokens[2]}/search", json={}
+        )
+        assert limited.status_code == 429
+        assert limited.json()["detail"]["code"] == "rate_limited"
+        assert "retry-after" in limited.headers
+
+        # Reset buckets and verify valid link caps/body caps.
+        delattr(app.state, "public_search_rate_buckets")
+        settings.public_search_rate_limit = 120
+        ok = client.post(f"/api/public/links/{token}/search", json={})
+        assert ok.status_code == 200
+        for payload in (
+            {"q": "x" * 501},
+            {"event_tags": [f"event-{i}" for i in range(33)]},
+            {"person_ids": [str(uuid.uuid4()) for _ in range(101)]},
+            {"speaker_ids": [str(uuid.uuid4()) for _ in range(101)]},
+            {"ministry_group_ids": [str(uuid.uuid4()) for _ in range(101)]},
+            {"page": 0},
+            {"page": 10001},
+            {"per_page": 101},
+        ):
+            rejected = client.post(f"/api/public/links/{token}/search", json=payload)
+            assert rejected.status_code == 422, (payload, rejected.status_code)
+            assert token not in rejected.text
+            assert rejected.json()["detail"] == {
+                "code": "invalid_search",
+                "message": "Invalid search request",
+            }
+        too_big = client.post(
+            f"/api/public/links/{token}/search",
+            content=b'{"q":"' + b"x" * (66 * 1024) + b'"}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert too_big.status_code == 413
+        assert too_big.json()["detail"]["code"] == "request_too_large"
+        assert token not in too_big.text
+        # Invalid tokens stay uniform 404 even with an oversized body.
+        assert_unavailable(
+            client.post(
+                "/api/public/links/" + "D" * 43 + "/search",
+                content=b"x" * (66 * 1024),
+                headers={"Content-Type": "application/json"},
+            )
         )
     finally:
         settings.public_search_rate_limit = old_limit

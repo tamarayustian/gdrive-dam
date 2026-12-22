@@ -100,10 +100,13 @@ class LinkSummary:
     status: str
     download_enabled: bool
     created_by: uuid.UUID | None
+    created_by_name: str | None
     created_at: datetime
     updated_by: uuid.UUID | None
+    updated_by_name: str | None
     updated_at: datetime
     last_change_note: str | None
+    unavailable_item_count: int = 0
 
     @property
     def created_by_id(self) -> uuid.UUID | None:
@@ -122,10 +125,13 @@ class LinkSummary:
             "status": self.status,
             "download_enabled": self.download_enabled,
             "created_by": str(self.created_by) if self.created_by else None,
+            "created_by_name": self.created_by_name,
             "created_at": _iso(self.created_at),
             "updated_by": str(self.updated_by) if self.updated_by else None,
+            "updated_by_name": self.updated_by_name,
             "updated_at": _iso(self.updated_at),
             "last_change_note": self.last_change_note,
+            "unavailable_item_count": self.unavailable_item_count,
         }
 
 
@@ -162,11 +168,14 @@ class LinkDetail:
     status: str
     download_enabled: bool
     created_by: uuid.UUID | None
+    created_by_name: str | None
     created_at: datetime
     updated_by: uuid.UUID | None
+    updated_by_name: str | None
     updated_at: datetime
     last_change_note: str | None
     items: tuple[LinkSnapshotItem, ...]
+    unavailable_item_count: int = 0
 
     @property
     def created_by_id(self) -> uuid.UUID | None:
@@ -189,10 +198,13 @@ class LinkDetail:
             "status": self.status,
             "download_enabled": self.download_enabled,
             "created_by": str(self.created_by) if self.created_by else None,
+            "created_by_name": self.created_by_name,
             "created_at": _iso(self.created_at),
             "updated_by": str(self.updated_by) if self.updated_by else None,
+            "updated_by_name": self.updated_by_name,
             "updated_at": _iso(self.updated_at),
             "last_change_note": self.last_change_note,
+            "unavailable_item_count": self.unavailable_item_count,
             "items": [item.as_dict() for item in self.items],
         }
 
@@ -330,11 +342,16 @@ def _set_audit(
         link.last_change_note = note
 
 
-def _link_detail(db: Session, link: AudienceLink) -> LinkDetail:
+def _link_detail(
+    db: Session, link: AudienceLink, user_names: dict[uuid.UUID, str] | None = None
+) -> LinkDetail:
     rows = db.execute(
         select(DriveItem)
         .join(AudienceLinkItem, AudienceLinkItem.item_id == DriveItem.id)
-        .where(AudienceLinkItem.link_id == link.id)
+        .where(
+            AudienceLinkItem.link_id == link.id,
+            DriveItem.status == DriveItemStatus.ready.value,
+        )
         .order_by(
             nulls_last(DriveItem.capture_time.desc()),
             nulls_last(DriveItem.indexed_at.desc()),
@@ -352,6 +369,18 @@ def _link_detail(db: Session, link: AudienceLink) -> LinkDetail:
         )
         for item in rows
     )
+    total_members = int(
+        db.scalar(
+            select(func.count())
+            .select_from(AudienceLinkItem)
+            .where(AudienceLinkItem.link_id == link.id)
+        )
+        or 0
+    )
+    if user_names is None:
+        user_names = _resolve_user_names(
+            db, [link.created_by_id, link.updated_by_id]
+        )
     return LinkDetail(
         id=link.id,
         public_token=link.public_token,
@@ -361,12 +390,43 @@ def _link_detail(db: Session, link: AudienceLink) -> LinkDetail:
         status=link.status,
         download_enabled=bool(link.download_enabled),
         created_by=link.created_by_id,
+        created_by_name=user_names.get(link.created_by_id)
+        if link.created_by_id
+        else None,
         created_at=link.created_at,
         updated_by=link.updated_by_id,
+        updated_by_name=user_names.get(link.updated_by_id)
+        if link.updated_by_id
+        else None,
         updated_at=link.updated_at,
         last_change_note=link.last_change_note,
         items=items,
+        unavailable_item_count=max(0, total_members - len(items)),
     )
+
+
+def _user_label(user: User | None, user_id: uuid.UUID) -> str:
+    if user is not None:
+        display_name = (user.display_name or "").strip()
+        if display_name:
+            return display_name
+        email = (user.email or "").strip()
+        if email:
+            return email
+    return str(user_id)
+
+
+def _resolve_user_names(
+    db: Session, user_ids: list[uuid.UUID | None]
+) -> dict[uuid.UUID, str]:
+    ids = {user_id for user_id in user_ids if user_id is not None}
+    if not ids:
+        return {}
+    users = {
+        user.id: user
+        for user in db.scalars(select(User).where(User.id.in_(ids))).all()
+    }
+    return {user_id: _user_label(users.get(user_id), user_id) for user_id in ids}
 
 
 # ---------------------------------------------------------------------------
@@ -426,29 +486,60 @@ def list_links(db: Session, actor: User) -> list[LinkSummary]:
     )
     if not links:
         return []
-    counts = dict(
+    link_ids = [link.id for link in links]
+    total_counts = dict(
         db.execute(
             select(AudienceLinkItem.link_id, func.count(AudienceLinkItem.item_id))
-            .where(AudienceLinkItem.link_id.in_([link.id for link in links]))
+            .where(AudienceLinkItem.link_id.in_(link_ids))
             .group_by(AudienceLinkItem.link_id)
         ).all()
     )
-    return [
-        LinkSummary(
-            id=link.id,
-            title=link.title,
-            public_url=_public_url(link.public_token),
-            item_count=int(counts.get(link.id, 0)),
-            status=link.status,
-            download_enabled=bool(link.download_enabled),
-            created_by=link.created_by_id,
-            created_at=link.created_at,
-            updated_by=link.updated_by_id,
-            updated_at=link.updated_at,
-            last_change_note=link.last_change_note,
+    ready_counts = dict(
+        db.execute(
+            select(AudienceLinkItem.link_id, func.count(AudienceLinkItem.item_id))
+            .join(DriveItem, DriveItem.id == AudienceLinkItem.item_id)
+            .where(
+                AudienceLinkItem.link_id.in_(link_ids),
+                DriveItem.status == DriveItemStatus.ready.value,
+            )
+            .group_by(AudienceLinkItem.link_id)
+        ).all()
+    )
+    user_names = _resolve_user_names(
+        db,
+        [
+            user_id
+            for link in links
+            for user_id in (link.created_by_id, link.updated_by_id)
+        ],
+    )
+    summaries: list[LinkSummary] = []
+    for link in links:
+        total = int(total_counts.get(link.id, 0))
+        visible = int(ready_counts.get(link.id, 0))
+        summaries.append(
+            LinkSummary(
+                id=link.id,
+                title=link.title,
+                public_url=_public_url(link.public_token),
+                item_count=visible,
+                status=link.status,
+                download_enabled=bool(link.download_enabled),
+                created_by=link.created_by_id,
+                created_by_name=user_names.get(link.created_by_id)
+                if link.created_by_id
+                else None,
+                created_at=link.created_at,
+                updated_by=link.updated_by_id,
+                updated_by_name=user_names.get(link.updated_by_id)
+                if link.updated_by_id
+                else None,
+                updated_at=link.updated_at,
+                last_change_note=link.last_change_note,
+                unavailable_item_count=max(0, total - visible),
+            )
         )
-        for link in links
-    ]
+    return summaries
 
 
 def get_link(db: Session, actor: User, link_id: uuid.UUID) -> LinkDetail:

@@ -128,6 +128,9 @@ def test_create_list_get_snapshot_and_safe_summary(db_session: Session) -> None:
     assert detail.item_count == 2
     assert detail.created_by == team.id
     assert detail.updated_by == team.id
+    assert detail.created_by_name == team.display_name
+    assert detail.updated_by_name == team.display_name
+    assert detail.unavailable_item_count == 0
     assert detail.last_change_note is None
     assert {item.id for item in detail.items} == {a.id, b.id}
     assert detail.item_ids == [item.id for item in detail.items]
@@ -140,10 +143,13 @@ def test_create_list_get_snapshot_and_safe_summary(db_session: Session) -> None:
         "status",
         "download_enabled",
         "created_by",
+        "created_by_name",
         "created_at",
         "updated_by",
+        "updated_by_name",
         "updated_at",
         "last_change_note",
+        "unavailable_item_count",
         "items",
     }
     assert set(detail_payload) == safe_fields
@@ -160,6 +166,11 @@ def test_create_list_get_snapshot_and_safe_summary(db_session: Session) -> None:
     assert summary.download_enabled is True
     assert summary.created_by == team.id
     assert summary.updated_by == team.id
+    assert summary.created_by_name == team.display_name
+    assert summary.updated_by_name == team.display_name
+    assert summary.unavailable_item_count == 0
+    assert summary.as_dict()["created_by_name"] == team.display_name
+    assert summary.as_dict()["updated_by_name"] == team.display_name
     assert set(summary.as_dict()) == {
         "id",
         "title",
@@ -168,10 +179,13 @@ def test_create_list_get_snapshot_and_safe_summary(db_session: Session) -> None:
         "status",
         "download_enabled",
         "created_by",
+        "created_by_name",
         "created_at",
         "updated_by",
+        "updated_by_name",
         "updated_at",
         "last_change_note",
+        "unavailable_item_count",
     }
     assert "public_token" not in summary.as_dict()
 
@@ -699,3 +713,85 @@ def test_api_team_leader_maintainer_allowed_manage_links(
     listed = client.get("/api/links")
     assert listed.status_code == 200
     assert len(listed.json()["links"]) == 3
+
+
+def test_link_creator_and_updater_names_resolve_display_email_and_id_fallback(
+    client: TestClient,
+    login_as: Any,
+    db_session: Session,
+) -> None:
+    editor = make_user(db_session, "team_member", email="editor@example.org")
+    editor.display_name = "  Editor Display  "
+    email_only = make_user(db_session, "leader", email="leader-email@example.org")
+    email_only.display_name = ""
+    db_session.flush()
+    item = make_item(db_session, name="named.jpg")
+
+    link = create_link(db_session, editor, "Named link", [item.id])
+    detail = get_link(db_session, editor, link.id)
+    assert detail.created_by == editor.id
+    assert detail.created_by_name == "Editor Display"
+    assert detail.updated_by_name == "Editor Display"
+
+    update_settings(db_session, email_only, link.id, title="Renamed", note="by leader")
+    detail = get_link(db_session, editor, link.id)
+    assert detail.created_by == editor.id
+    assert detail.created_by_name == "Editor Display"
+    assert detail.updated_by == email_only.id
+    assert detail.updated_by_name == "leader-email@example.org"
+    summary = next(s for s in list_links(db_session, editor) if s.id == link.id)
+    assert summary.created_by_name == "Editor Display"
+    assert summary.updated_by_name == "leader-email@example.org"
+
+    session = login_as("team_member", email="api-links@example.org")
+    api_listed = client.get("/api/links")
+    assert api_listed.status_code == 200
+    entry = next(e for e in api_listed.json()["links"] if e["id"] == str(link.id))
+    assert entry["created_by"] == str(editor.id)
+    assert entry["created_by_name"] == "Editor Display"
+    assert entry["updated_by"] == str(email_only.id)
+    assert entry["updated_by_name"] == "leader-email@example.org"
+
+
+def test_link_ready_visible_snapshot_after_item_trashed_keeps_membership(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    team = make_user(db_session, "team_member")
+    ready = make_item(db_session, name="ready.jpg")
+    doomed = make_item(db_session, name="doomed-secret-name.jpg")
+    link = create_link(db_session, team, "Trash test", [ready.id, doomed.id])
+    token = link.public_token
+    assert snapshot_ids(db_session, link.id) == {ready.id, doomed.id}
+
+    doomed.status = DriveItemStatus.trashed.value
+    db_session.flush()
+
+    detail = get_link(db_session, team, link.id)
+    assert detail.item_count == 1
+    assert detail.unavailable_item_count == 1
+    assert {item.id for item in detail.items} == {ready.id}
+    doom_marker = "doomed-secret-name.jpg"
+    detail_payload = detail.as_dict()
+    assert doom_marker not in str(detail_payload)
+    assert str(doomed.id) not in str(detail_payload)
+
+    summary = next(s for s in list_links(db_session, team) if s.id == link.id)
+    assert summary.item_count == 1
+    assert summary.unavailable_item_count == 1
+
+    # Internal snapshot membership is preserved; public view hides non-ready.
+    assert snapshot_ids(db_session, link.id) == {ready.id, doomed.id}
+    gallery = client.get(f"/api/public/links/{token}")
+    assert gallery.status_code == 200
+    assert gallery.json()["total"] == 1
+    assert [item["id"] for item in gallery.json()["items"]] == [str(ready.id)]
+    assert doom_marker not in gallery.text
+
+    # Editor round-trip using ready-visible detail does not 409, and rejects
+    # explicitly re-adding a non-ready item.
+    replaced = replace_selection(db_session, team, link.id, detail.item_ids)
+    assert replaced.id == link.id
+    assert snapshot_ids(db_session, link.id) == {ready.id}
+    with pytest.raises(LinkItemNotReadyError):
+        replace_selection(db_session, team, link.id, [doomed.id])

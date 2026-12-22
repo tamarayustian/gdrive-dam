@@ -44,6 +44,7 @@ from app.models import (
     User,
 )
 from app.permissions import require_capability
+from app.services.bbox import serialize_bbox
 from app.worker.analyzer import EMBEDDING_DIM
 
 # Hybrid rank-fusion weights. Lexical matches are always candidate matches (so
@@ -54,6 +55,10 @@ LEXICAL_WEIGHT = 0.4
 SEMANTIC_MIN_SIMILARITY = 0.15
 DEFAULT_PER_PAGE = 48
 MAX_PER_PAGE = 100
+MAX_PAGE = 10000
+MAX_QUERY_LENGTH = 500
+MAX_EVENT_TAGS = 32
+MAX_ENTITY_FILTER_IDS = 100
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -63,15 +68,23 @@ class SearchQueryFields(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    q: str | None = None
-    person_ids: list[uuid.UUID] = Field(default_factory=list)
-    speaker_ids: list[uuid.UUID] = Field(default_factory=list)
-    ministry_group_ids: list[uuid.UUID] = Field(default_factory=list)
-    event_tags: list[str] = Field(default_factory=list)
+    q: str | None = Field(default=None, max_length=MAX_QUERY_LENGTH)
+    person_ids: list[uuid.UUID] = Field(
+        default_factory=list, max_length=MAX_ENTITY_FILTER_IDS
+    )
+    speaker_ids: list[uuid.UUID] = Field(
+        default_factory=list, max_length=MAX_ENTITY_FILTER_IDS
+    )
+    ministry_group_ids: list[uuid.UUID] = Field(
+        default_factory=list, max_length=MAX_ENTITY_FILTER_IDS
+    )
+    event_tags: list[str] = Field(
+        default_factory=list, max_length=MAX_EVENT_TAGS
+    )
     media_type: Literal["photo", "video"] | None = None
     date_from: datetime | None = None
     date_to: datetime | None = None
-    page: int = Field(default=1, ge=1)
+    page: int = Field(default=1, ge=1, le=MAX_PAGE)
     per_page: int = Field(default=DEFAULT_PER_PAGE, ge=1, le=MAX_PER_PAGE)
 
     @field_validator("q")
@@ -939,7 +952,7 @@ def serialize_item_detail(db: Session, item: DriveItem) -> dict[str, Any]:
                 {
                     "id": str(observation.id),
                     "frame_time_s": observation.frame_time_s,
-                    "bbox": observation.bbox_json,
+                    "bbox": serialize_bbox(observation.bbox_json),
                     "det_score": observation.det_score,
                     "model": observation.model,
                     "cluster_status": cluster.status if cluster is not None else None,
@@ -1092,6 +1105,7 @@ def serialize_public_search_page(
         "total": page.total,
         "page": page.page,
         "per_page": page.per_page,
+        "has_more": page.has_more,
     }
 
 
@@ -1135,8 +1149,6 @@ def serialize_public_item_detail(
                     "description": annotation.description,
                     "segment_start_s": annotation.segment_start_s,
                     "segment_end_s": annotation.segment_end_s,
-                    "model": annotation.model,
-                    "prompt_version": annotation.prompt_version,
                     "advisory": True,
                 }
                 for annotation in annotations
@@ -1145,9 +1157,8 @@ def serialize_public_item_detail(
                 {
                     "id": str(observation.id),
                     "frame_time_s": observation.frame_time_s,
-                    "bbox": observation.bbox_json,
+                    "bbox": serialize_bbox(observation.bbox_json),
                     "det_score": observation.det_score,
-                    "model": observation.model,
                     "cluster_status": cluster.status if cluster is not None else None,
                     "confirmed_person": _confirmed_face_name(context, cluster),
                 }
@@ -1160,7 +1171,6 @@ def serialize_public_item_detail(
                     "height": artifact.height,
                     "duration_s": artifact.duration_s,
                     "frame_time_s": artifact.frame_time_s,
-                    "model_version": artifact.model_version,
                     "url": (
                         f"{base}/thumbnail"
                         if artifact.kind in {"thumbnail", "poster"}
@@ -1176,8 +1186,113 @@ def serialize_public_item_detail(
     return payload
 
 
+def serialize_public_facets(
+    db: Session, item_ids: set[uuid.UUID] | list[uuid.UUID]
+) -> dict[str, Any]:
+    """Return safe snapshot-scoped filter facets for the public gallery.
+
+    Only active canonical entities actually referenced by ready snapshot items
+    (mapped tags or confirmed face clusters) appear; candidates, merged
+    sources, aliases, outside items and library-wide counts are never exposed.
+    """
+
+    empty: dict[str, Any] = {
+        "people": [],
+        "speakers": [],
+        "ministry_groups": [],
+        "event_tags": [],
+    }
+    ids = list(dict.fromkeys(item_ids))
+    if not ids:
+        return empty
+
+    _, resolved = _load_entity_maps(db)
+    entity_buckets: dict[str, dict[uuid.UUID, MasterEntity]] = {
+        EntityKind.person.value: {},
+        EntityKind.speaker.value: {},
+        EntityKind.ministry_group.value: {},
+    }
+    event_labels: dict[str, str] = {}
+    tags = db.scalars(
+        select(ItemTag).where(
+            ItemTag.item_id.in_(ids),
+            ItemTag.kind.in_(
+                [
+                    ItemTagKind.person.value,
+                    ItemTagKind.speaker.value,
+                    ItemTagKind.ministry_group.value,
+                    ItemTagKind.event.value,
+                ]
+            ),
+        )
+    ).all()
+    for tag in tags:
+        if tag.kind == ItemTagKind.event.value:
+            label = tag.label.strip()
+            if label:
+                event_labels.setdefault(label.casefold(), label)
+            continue
+        if tag.entity_id is None:
+            continue
+        canonical = resolved.get(tag.entity_id)
+        if (
+            canonical is None
+            or canonical.status != EntityStatus.active.value
+            or canonical.kind != tag.kind
+        ):
+            continue
+        entity_buckets[tag.kind][canonical.id] = canonical
+
+    cluster_entity_ids = db.scalars(
+        select(FaceCluster.entity_id)
+        .join(FaceClusterMember, FaceClusterMember.cluster_id == FaceCluster.id)
+        .join(
+            FaceObservation,
+            FaceObservation.id == FaceClusterMember.observation_id,
+        )
+        .where(
+            FaceObservation.item_id.in_(ids),
+            FaceCluster.status == FaceClusterStatus.confirmed.value,
+            FaceCluster.entity_id.is_not(None),
+        )
+    ).all()
+    for entity_id in cluster_entity_ids:
+        if entity_id is None:
+            continue
+        canonical = resolved.get(entity_id)
+        if (
+            canonical is not None
+            and canonical.status == EntityStatus.active.value
+            and canonical.kind == EntityKind.person.value
+        ):
+            entity_buckets[EntityKind.person.value][canonical.id] = canonical
+
+    def entries(kind: str) -> list[dict[str, str]]:
+        rows = [
+            {"id": str(entity.id), "name": entity.name, "label": entity.name}
+            for entity in entity_buckets[kind].values()
+        ]
+        rows.sort(key=lambda entry: (entry["name"].casefold(), entry["id"]))
+        return rows
+
+    event_tags = sorted(
+        event_labels.values(), key=lambda label: (label.casefold(), label)
+    )
+    return {
+        "people": entries(EntityKind.person.value),
+        "speakers": entries(EntityKind.speaker.value),
+        "ministry_groups": entries(EntityKind.ministry_group.value),
+        "event_tags": event_tags,
+    }
+
+
 __all__ = [
     "ItemViewContext",
+    "MAX_ENTITY_FILTER_IDS",
+    "MAX_EVENT_TAGS",
+    "MAX_PAGE",
+    "MAX_PER_PAGE",
+    "MAX_QUERY_LENGTH",
     "SearchHit",
     "SearchPage",
     "SearchQuery",
@@ -1186,6 +1301,7 @@ __all__ = [
     "build_item_context",
     "serialize_item",
     "serialize_item_detail",
+    "serialize_public_facets",
     "serialize_public_item_detail",
     "serialize_public_items",
     "serialize_public_search_page",

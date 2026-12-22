@@ -341,3 +341,84 @@ def test_google_oidc_provider_builds_authorization_url_without_secret() -> None:
     assert {"openid", "email", "profile"}.issubset(scopes)
     assert "super-secret-value" not in url
     assert query.get("client_secret") is None
+
+
+def test_oauth_callback_browser_denial_redirects_to_safe_login_error_code(
+    client: TestClient,
+    fake_oidc,
+    db_session: Session,
+) -> None:
+    browser_accept = (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    )
+
+    # Invalid state: no secret/token in query, HTML gets 303 to /login?error=...
+    response = client.get(
+        "/auth/google/callback",
+        params={"code": "leaky-code", "state": "wrong"},
+        headers={"Accept": browser_accept},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login?error=invalid_state"
+    assert "leaky-code" not in response.headers["location"]
+    assert "gdd_session=" not in response.headers.get("set-cookie", "").lower()
+
+    # Missing code with valid state.
+    _login, state = start_google_login(client)
+    missing = client.get(
+        "/auth/google/callback",
+        params={"state": state},
+        headers={"Accept": browser_accept},
+        follow_redirects=False,
+    )
+    assert missing.status_code == 303
+    assert missing.headers["location"] == "/login?error=missing_code"
+
+    # Unapproved Google identity: HTML redirect, no email in query/Location.
+    fake_oidc.identity = GoogleIdentity(
+        sub="g-stranger", email="stranger@example.org", name="Stranger"
+    )
+    _login, state = start_google_login(client)
+    unapproved = client.get(
+        "/auth/google/callback",
+        params={"code": "valid-code", "state": state},
+        headers={"Accept": browser_accept},
+        follow_redirects=False,
+    )
+    assert unapproved.status_code == 303
+    assert unapproved.headers["location"] == "/login?error=not_approved"
+    assert "stranger" not in unapproved.headers["location"]
+    assert "valid-code" not in unapproved.headers["location"]
+    assert db_session.scalar(
+        select(User).where(User.email == "stranger@example.org")
+    ) is None
+
+    # Disabled user: HTML redirect with safe account_disabled code.
+    make_user(db_session, "disabled@example.org", status="disabled")
+    fake_oidc.identity = GoogleIdentity(
+        sub="g-disabled", email="disabled@example.org", name="Disabled"
+    )
+    _login, state = start_google_login(client)
+    disabled = client.get(
+        "/auth/google/callback",
+        params={"code": "valid-code", "state": state},
+        headers={"Accept": browser_accept},
+        follow_redirects=False,
+    )
+    assert disabled.status_code == 303
+    assert disabled.headers["location"] == "/login?error=account_disabled"
+
+    # API/JSON callers keep the exact JSON error contract.
+    fake_oidc.identity = GoogleIdentity(
+        sub="g-stranger", email="stranger@example.org", name="Stranger"
+    )
+    _login, state = start_google_login(client)
+    json_response = client.get(
+        "/auth/google/callback",
+        params={"code": "valid-code", "state": state},
+        headers={"Accept": "application/json"},
+        follow_redirects=False,
+    )
+    assert json_response.status_code == 403
+    assert json_response.json()["detail"]["code"] == "not_approved"

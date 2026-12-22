@@ -54,9 +54,13 @@ from app.models import (
     ItemTag,
     MasterEntity,
     User,
-    UserStatus,
 )
 from app.permissions import can_undo, can_use_library
+from app.auth import is_active_user
+from app.services.entity_tags import (
+    entity_tags_for_entity,
+    merge_and_relabel_entity_tags,
+)
 
 ALLOWED_CHANGE_SCOPES = frozenset(scope.value for scope in ChangeScope)
 
@@ -336,19 +340,11 @@ def _role_value(role: Any) -> str:
     return role.value if hasattr(role, "value") else str(role)
 
 
-def _status_value(status: Any) -> str:
-    return status.value if hasattr(status, "value") else str(status)
-
-
-def _is_approved(actor: User) -> bool:
-    return getattr(actor, "approved_at", None) is not None
-
-
 def _require_actor(actor: User | None, *, capability: str) -> User:
     if actor is None or actor.id is None:
         raise HistoryPermissionError("Authentication required")
-    if _status_value(actor.status) != UserStatus.active.value or not _is_approved(actor):
-        raise HistoryPermissionError("Account is not active or approved")
+    if not is_active_user(actor):
+        raise HistoryPermissionError("Account is not active")
     check = can_undo if capability == "undo" else can_use_library
     if not check(actor.role):
         raise HistoryPermissionError(f"Missing required capability: {capability}")
@@ -1494,8 +1490,56 @@ def _undo_rename_entity(
             f"Cannot restore name {old_name!r}: another active entity uses it"
         )
 
+    before_tags = _snapshot_tags(original, "before_json")
+    after_tags = _snapshot_tags(original, "after_json")
+    affected_tag_ids = {
+        parsed
+        for key in set(before_tags) | set(after_tags)
+        if (parsed := _uuid_or_none(key)) is not None
+    }
+    current_tags = {
+        str(row.id): row
+        for row in (
+            db.scalars(select(ItemTag).where(ItemTag.id.in_(affected_tag_ids))).all()
+            if affected_tag_ids
+            else []
+        )
+    }
+    for tag_key, snapshot in after_tags.items():
+        row = current_tags.get(tag_key)
+        if row is None or not _tag_matches_snapshot(row, snapshot):
+            raise _state_conflict(
+                "Item tags changed after the rename and cannot be restored safely"
+            )
+    for tag_key in before_tags:
+        if tag_key not in after_tags and tag_key in current_tags:
+            raise _state_conflict(
+                "Item tags changed after the rename and cannot be restored safely"
+            )
+    before_tag_tuples = {_db_tag_key(snap) for snap in before_tags.values()}
+    if before_tag_tuples:
+        for row in db.scalars(select(ItemTag)).all():
+            if row.id in affected_tag_ids:
+                continue
+            current_key = (
+                str(row.item_id),
+                row.kind,
+                row.label,
+                str(row.entity_id) if row.entity_id else None,
+            )
+            if current_key in before_tag_tuples:
+                raise _state_conflict(
+                    "Restoring renamed tags would collide with a later unrelated tag"
+                )
+
     _restore_aliases(db, before_aliases, after_aliases)
     _restore_entity_from_snapshot(entity, before_ent)
+    db.flush()
+    _restore_item_tags(db, before_tags, after_tags, actor=actor)
+    # Restoring a pre-rename duplicate target-label row could leave a stale
+    # label for the restored entity; canonicalize to the restored name again.
+    restored_tags = entity_tags_for_entity(db, entity.id)
+    merge_and_relabel_entity_tags(db, restored_tags, entity.name)
     db.flush()
 
 

@@ -1637,3 +1637,74 @@ def test_auto_candidate_clustering_respects_quality_gates_and_workflow(
     assert db_session.get(FaceCluster, empty_candidate.id) is None
     assert db_session.get(FaceCluster, confirmed.id) is not None
     assert db_session.get(FaceCluster, ignored.id) is not None
+
+
+def test_rename_updates_stored_entity_tag_labels_facets_and_cluster_bbox_list(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    from app.services.entities import cluster_payload
+    from app.services.tags import TagService
+
+    alice = create_entity(db_session, regular_member, "person", "Alice").entity
+    item = make_item(db_session, name="tagged.jpg")
+    tag = add_tag(db_session, item, "person", "Alice", entity_id=alice.id)
+    cluster = make_cluster(db_session, status="confirmed", entity_id=alice.id)
+    regular_face = add_face(db_session, item, cluster)
+    legacy_face = FaceObservation(
+        item_id=item.id,
+        bbox_json={"legacy": "malformed"},
+        det_score=0.5,
+        embedding=deterministic_vector(b"legacy-face", FACE_EMBEDDING_DIM),
+        model="fake-face-v1",
+    )
+    db_session.add(legacy_face)
+    db_session.flush()
+    db_session.add(
+        FaceClusterMember(cluster_id=cluster.id, observation_id=legacy_face.id)
+    )
+    db_session.flush()
+
+    payload = cluster_payload(db_session, cluster)
+    by_id = {entry["id"]: entry for entry in payload["observations"]}
+    assert by_id[str(regular_face.id)]["bbox"] == [0.1, 0.2, 0.3, 0.4]
+    assert by_id[str(legacy_face.id)]["bbox"] is None
+
+    rename_entity(db_session, regular_member, alice.id, "Alicia")
+    db_session.refresh(tag)
+    assert tag.label == "Alicia"
+    assert serialize_item_detail(db_session, item)["people"] == ["Alicia"]
+    facets = TagService(db_session).list_tags(kind="person")
+    assert [(facet.label, facet.item_count) for facet in facets] == [("Alicia", 1)]
+    assert "Alice" not in {facet.label for facet in facets}
+
+
+def test_rename_duplicate_canonical_entity_tag_collapses_without_conflict(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    from app.services.tags import TagService
+
+    alice = create_entity(db_session, regular_member, "person", "Alice").entity
+    item = make_item(db_session, name="dupe.jpg")
+    old_tag = add_tag(db_session, item, "person", "Alice", entity_id=alice.id)
+    existing_new = add_tag(
+        db_session, item, "person", "Renamed", entity_id=alice.id
+    )
+
+    result = rename_entity(db_session, regular_member, alice.id, "Renamed")
+    db_session.flush()
+    person_tags = [
+        tag
+        for tag in db_session.scalars(select(ItemTag).where(ItemTag.item_id == item.id)).all()
+        if tag.kind == "person"
+    ]
+    assert len(person_tags) == 1
+    assert person_tags[0].label == "Renamed"
+    assert person_tags[0].entity_id == alice.id
+    assert {person_tags[0].id} == {existing_new.id}
+    assert old_tag.id not in {tag.id for tag in person_tags}
+    assert len(result.event.before_json["item_tags"]) == 2
+    assert len(result.event.after_json["item_tags"]) == 1
+    facets = TagService(db_session).list_tags(kind="person")
+    assert [(facet.label, facet.item_count) for facet in facets] == [("Renamed", 1)]

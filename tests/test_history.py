@@ -1068,14 +1068,22 @@ def test_permissions_deny_disabled_unapproved_viewer_and_missing_change(
     )[0]
     for actor in (
         make_user(db_session, "team_member", status="disabled"),
-        make_user(db_session, "team_member", approved=False),
-        make_user(db_session, "regular_member", approved=False),
         User(email="viewer@example.org", role="viewer", status="active"),
     ):
         with pytest.raises(PermissionError):
             undo_change(db_session, actor, change.id)
         with pytest.raises(PermissionError):
             list_history(db_session, actor, page=1, per_page=10)
+
+    # Active accounts are approved consistently with auth/permissions even if
+    # legacy/seeded rows predate approved_at backfill.
+    unapproved_team = make_user(db_session, "team_member", approved=False)
+    assert unapproved_team.approved_at is None
+    page = list_history(db_session, unapproved_team, page=1, per_page=10)
+    assert [event.id for event in page.items] == [change.id]
+    compensating = undo_change(db_session, unapproved_team, change.id)
+    db_session.flush()
+    assert compensating.undo_of_id == change.id
 
     with pytest.raises(ChangeNotFoundError) as exc:
         undo_change(db_session, team_user, uuid.uuid4())
@@ -1647,3 +1655,59 @@ def test_history_api_undo_response_attributes_original_actor_and_undoer(
     by_id = {entry["id"]: entry for entry in listed.json()["events"]}
     assert by_id[str(original.id)]["actor"]["id"] == str(team.user.id)
     assert by_id[str(original.id)]["actor"]["email"] == team.user.email
+
+
+def test_undo_rename_restores_previous_tag_labels_and_merged_duplicate_rows(
+    db_session: Session, team_user: User
+) -> None:
+    from app.services.tags import TagService
+
+    alice = create_entity(db_session, team_user, "person", "Alice").entity
+    item1 = make_item(db_session, name="one.jpg")
+    item2 = make_item(db_session, name="two.jpg")
+    old_tag1 = add_tag(db_session, item1, "person", "Alice", entity_id=alice.id)
+    canonical_duplicate = add_tag(
+        db_session, item1, "person", "Alicia", entity_id=alice.id
+    )
+    old_tag2 = add_tag(db_session, item2, "person", "Alice", entity_id=alice.id)
+    original_rows = {
+        row.id: (row.item_id, row.kind, row.label, row.entity_id)
+        for row in [old_tag1, canonical_duplicate, old_tag2]
+    }
+
+    rename = rename_entity(db_session, team_user, alice.id, "Alicia")
+    db_session.flush()
+    # Duplicate canonical rows on item1 are deterministically collapsed to one;
+    # item2's row is relabelled to the canonical name.
+    item1_tags = [t for t in tags_for_item(db_session, item1) if t.kind == "person"]
+    assert len(item1_tags) == 1
+    assert item1_tags[0].label == "Alicia"
+    assert item1_tags[0].entity_id == alice.id
+    item2_tags = [t for t in tags_for_item(db_session, item2) if t.kind == "person"]
+    assert len(item2_tags) == 1
+    assert item2_tags[0].label == "Alicia"
+    person_facets = TagService(db_session).list_tags(kind="person")
+    assert {facet.label for facet in person_facets} == {"Alicia"}
+    assert sum(facet.item_count for facet in person_facets) == 2
+    assert rename.event.before_json["item_tags"]
+    assert len(rename.event.before_json["item_tags"]) == 3
+    assert len(rename.event.after_json["item_tags"]) == 2
+
+    undo_change(db_session, team_user, rename.event.id)
+    db_session.flush()
+    restored_rows = {
+        row.id: (row.item_id, row.kind, row.label, row.entity_id)
+        for row in tags_for_item(db_session, item1) + tags_for_item(db_session, item2)
+        if row.kind == "person"
+    }
+    # Undo restores the canonical Alice rows and drops the redundant target-name
+    # duplicate so facets/search never show a stale label after undo.
+    expected_restored = {
+        key: value
+        for key, value in original_rows.items()
+        if key != canonical_duplicate.id
+    }
+    assert restored_rows == expected_restored
+    after_undo_facets = TagService(db_session).list_tags(kind="person")
+    assert {facet.label for facet in after_undo_facets} == {"Alice"}
+    assert sum(facet.item_count for facet in after_undo_facets) == 2
