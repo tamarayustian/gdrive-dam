@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.config import Settings
 from app.models import (
     AudienceLink,
     AudienceLinkItem,
@@ -1514,3 +1515,125 @@ def test_entities_api_permissions_csrf_auth_and_links_untouched(
     assert change_events(db_session) == []
     assert link_snapshot(db_session) == before_links
     assert link.id is not None
+
+
+def test_auto_candidate_clustering_respects_quality_gates_and_workflow(
+    db_session: Session, settings: Settings
+) -> None:
+    from app.services.face_clustering import (
+        assign_candidate_clusters,
+        reap_empty_candidate_clusters,
+    )
+
+    actor = make_user(db_session, "regular_member")
+    item = make_item(db_session, name="group.jpg")
+    vec_a = [1.0] + [0.0] * (FACE_EMBEDDING_DIM - 1)
+    near_weight = 0.9
+    vec_near = [near_weight, (1.0 - near_weight**2) ** 0.5] + [0.0] * (
+        FACE_EMBEDDING_DIM - 2
+    )
+    vec_b = [0.0, 1.0] + [0.0] * (FACE_EMBEDDING_DIM - 2)
+
+    def observation(
+        *,
+        embedding: list[float],
+        score: float = 0.95,
+        bbox: dict[str, float] | None = None,
+    ) -> FaceObservation:
+        row = FaceObservation(
+            item_id=item.id,
+            bbox_json=bbox or {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+            det_score=score,
+            embedding=embedding,
+            model="fake-face-v1",
+        )
+        db_session.add(row)
+        db_session.flush()
+        return row
+
+    alice = make_entity(db_session, name="Alice")
+    confirmed = make_cluster(db_session, status="confirmed", entity_id=alice.id)
+    confirmed_obs = observation(embedding=vec_a)
+    db_session.add(
+        FaceClusterMember(cluster_id=confirmed.id, observation_id=confirmed_obs.id)
+    )
+    ignored = make_cluster(db_session, status="ignored")
+    ignored_obs = observation(embedding=vec_a)
+    db_session.add(
+        FaceClusterMember(cluster_id=ignored.id, observation_id=ignored_obs.id)
+    )
+    db_session.flush()
+
+    shared_a = observation(embedding=vec_a)
+    shared_near = observation(embedding=vec_near)
+    distinct_b = observation(embedding=vec_b)
+    low_score = observation(embedding=vec_a, score=0.2)
+    tiny = observation(
+        embedding=vec_a,
+        bbox={"x": 0.1, "y": 0.2, "w": 0.01, "h": 0.01},
+    )
+
+    summary = assign_candidate_clusters(
+        db_session,
+        [shared_a, shared_near, distinct_b, low_score, tiny],
+        settings=settings,
+    )
+    assert summary.clusters_created == 2
+    assert summary.memberships_created == 3
+    assert summary.observations_skipped_quality == 2
+    assert change_events(db_session) == []
+
+    candidate_clusters = list(
+        db_session.scalars(
+            select(FaceCluster).where(FaceCluster.status == "candidate")
+        ).all()
+    )
+    assert len(candidate_clusters) == 2
+    assert all(c.entity_id is None for c in candidate_clusters)
+    assert all(c.suggested_entity_id is None for c in candidate_clusters)
+    assert all(c.created_by_id is None for c in candidate_clusters)
+    by_cluster: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for member in db_session.scalars(select(FaceClusterMember)).all():
+        by_cluster.setdefault(member.cluster_id, set()).add(member.observation_id)
+    assert shared_a.id in by_cluster[candidate_clusters[0].id] | by_cluster[
+        candidate_clusters[1].id
+    ]
+    shared_cluster = next(
+        c.id for c in candidate_clusters if shared_a.id in by_cluster.get(c.id, set())
+    )
+    assert shared_near.id in by_cluster[shared_cluster]
+    distinct_cluster = next(
+        c.id for c in candidate_clusters if distinct_b.id in by_cluster.get(c.id, set())
+    )
+    assert distinct_cluster != shared_cluster
+    assert low_score.id not in {
+        member.observation_id
+        for member in db_session.scalars(select(FaceClusterMember)).all()
+    }
+    assert tiny.id not in {
+        member.observation_id
+        for member in db_session.scalars(select(FaceClusterMember)).all()
+    }
+    # Existing confirmed/ignored clusters are never extended automatically.
+    assert by_cluster[confirmed.id] == {confirmed_obs.id}
+    assert by_cluster[ignored.id] == {ignored_obs.id}
+    assert low_score.id is not None and tiny.id is not None
+
+    # People review lists unnamed candidates; approval workflow still works.
+    listed = list_face_clusters(db_session, actor)
+    assert {entry["id"] for entry in listed} == {str(c.id) for c in candidate_clusters}
+    assert all(entry["status"] == "candidate" for entry in listed)
+    assert all(entry["entity_id"] is None and entry["entity_name"] is None for entry in listed)
+    confirmed_result = confirm_cluster(
+        db_session, actor, shared_cluster, new_name="Bob"
+    )
+    assert confirmed_result.cluster.status == "confirmed"
+    assert confirmed_result.entity.name == "Bob"
+    assert len(change_events(db_session)) == 1
+
+    # Reaping only removes empty candidate clusters, not confirmed/ignored ones.
+    empty_candidate = make_cluster(db_session)
+    assert reap_empty_candidate_clusters(db_session) == 1
+    assert db_session.get(FaceCluster, empty_candidate.id) is None
+    assert db_session.get(FaceCluster, confirmed.id) is not None
+    assert db_session.get(FaceCluster, ignored.id) is not None

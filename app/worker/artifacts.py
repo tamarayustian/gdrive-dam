@@ -432,6 +432,31 @@ class ArtifactStore:
         except OSError:
             pass
 
+    def list_item_ids(self) -> list[str]:
+        """Return canonical UUID item directories under the derived root."""
+        root = self.root
+        if not root.exists() or root.is_symlink():
+            return []
+        try:
+            root_resolved = root.resolve()
+            children = sorted(root.iterdir(), key=lambda path: path.name)
+        except OSError:
+            return []
+        item_ids: list[str] = []
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            try:
+                canonical = str(uuid.UUID(child.name))
+            except ValueError:
+                continue
+            if canonical != child.name:
+                continue
+            if not child.resolve().is_relative_to(root_resolved):
+                continue
+            item_ids.append(canonical)
+        return item_ids
+
     def list_generations(self, item_id: uuid.UUID | str) -> list[str]:
         """Return generation directories present for an item (lightweight)."""
         item_key = self._canonical_item_id(item_id)
@@ -454,6 +479,26 @@ class ArtifactStore:
             generations.append(child.name)
         return generations
 
+    def has_legacy(self, item_id: uuid.UUID | str) -> bool:
+        """Return whether default-layout (non-generation) files exist."""
+        item_key = self._canonical_item_id(item_id)
+        item_dir = self.root / item_key
+        if not item_dir.exists() or item_dir.is_symlink():
+            return False
+        root_resolved = self.root.resolve()
+        if not item_dir.resolve().is_relative_to(root_resolved):
+            return False
+        for child in item_dir.iterdir():
+            if child.name not in ALLOWED_KINDS:
+                continue
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if not child.resolve().is_relative_to(root_resolved):
+                continue
+            if any(child.iterdir()):
+                return True
+        return False
+
     def delete_legacy(self, item_id: uuid.UUID | str) -> None:
         """Remove default-layout (non-generation) derived files for an item."""
         item_key = self._canonical_item_id(item_id)
@@ -472,6 +517,11 @@ class ArtifactStore:
             if not resolved.is_relative_to(root_resolved):
                 continue
             shutil.rmtree(child)
+        try:
+            if item_dir.is_dir() and not any(item_dir.iterdir()):
+                item_dir.rmdir()
+        except OSError:
+            pass
 
     def list_item(
         self, item_id: uuid.UUID | str, *, generation: str | None = None

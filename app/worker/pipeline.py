@@ -46,6 +46,11 @@ from app.models import (
     MediaArtifact,
     utcnow,
 )
+from app.services.face_clustering import (
+    assign_candidate_clusters,
+    purge_face_cluster_memberships_for_item,
+    reap_empty_candidate_clusters,
+)
 from app.worker.analyzer import (
     MediaAnalyzer,
     l2_normalize,
@@ -734,8 +739,10 @@ def _resolve_job_payload(job: Any, db: Session) -> tuple[Any, dict[str, Any]]:
 
 
 def _purge_derived_rows(db: Session, item_id: uuid.UUID) -> None:
+    purge_face_cluster_memberships_for_item(db, item_id)
     for model in (AutoAnnotation, FaceObservation, MediaArtifact):
         db.execute(delete(model).where(model.item_id == item_id))
+    reap_empty_candidate_clusters(db)
 
 
 def _clear_derived_item(item: DriveItem) -> None:
@@ -1104,17 +1111,21 @@ def process_media(
                     prompt_version=annotation.prompt_version,
                 )
             )
+        face_rows: list[FaceObservation] = []
         for face in processed.faces:
-            db.add(
-                FaceObservation(
-                    item_id=item_id,
-                    frame_time_s=face.frame_time_s,
-                    bbox_json=face.bbox_json,
-                    det_score=face.det_score,
-                    embedding=face.embedding,
-                    model=face.model,
-                )
+            face_row = FaceObservation(
+                item_id=item_id,
+                frame_time_s=face.frame_time_s,
+                bbox_json=face.bbox_json,
+                det_score=face.det_score,
+                embedding=face.embedding,
+                model=face.model,
             )
+            db.add(face_row)
+            face_rows.append(face_row)
+        db.flush()
+        if face_rows:
+            assign_candidate_clusters(db, face_rows, settings=settings)
         fresh.capture_time = processed.capture_time
         fresh.capture_time_source = processed.capture_time_source
         fresh.media_type = processed.media_type

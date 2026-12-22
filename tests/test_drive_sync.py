@@ -13,7 +13,7 @@ from typing import Any, BinaryIO
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 
 from app.config import Settings, get_settings
 from app.drive.base import DriveChange, DriveItemInfo, DriveTokenExpired
@@ -29,10 +29,13 @@ from app.drive.sync import (
     SyncStats,
 )
 from app.main import app
+from app.worker.artifacts import ArtifactStore, ArtifactValidationError
 from app.models import (
     AutoAnnotation,
     DriveItem,
     DriveSyncState,
+    FaceCluster,
+    FaceClusterMember,
     FaceObservation,
     Job,
     MediaArtifact,
@@ -1345,6 +1348,250 @@ def test_google_drive_source_lazy_constructor_without_credentials(
     )
     with pytest.raises(DriveConfigurationError, match="not found"):
         missing.list_media("drive-main")
+
+
+def test_delta_trash_removes_derived_artifact_files_and_candidate_clusters(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    store = ArtifactStore(
+        settings.derived_root, max_bytes=settings.artifact_max_bytes
+    )
+    record = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"derived-thumbnail",
+        suffix=".jpg",
+        generation="gen-trash",
+    )
+    item.status = "ready"
+    item.indexed_at = _iso()
+    observation = FaceObservation(
+        item_id=item.id,
+        bbox_json={"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+        det_score=0.95,
+        embedding=[0.1] * 512,
+        model="fake-face",
+    )
+    db_session.add(observation)
+    db_session.flush()
+    cluster = FaceCluster(status="candidate")
+    db_session.add(cluster)
+    db_session.flush()
+    db_session.add(
+        FaceClusterMember(cluster_id=cluster.id, observation_id=observation.id)
+    )
+    db_session.add(
+        MediaArtifact(item_id=item.id, kind="thumbnail", path=record.relpath)
+    )
+    db_session.commit()
+    assert record.path.exists()
+
+    fake_source.upload(trashed(jpg("f1", rev="1")))
+    stats = service.sync_delta("drive-main")
+    assert stats.enqueued == 0
+    assert _items(db_session)["f1"].status == "deleted"
+    assert not record.path.exists()
+    assert store.list_item(item.id) == []
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+    assert db_session.scalar(select(func.count()).select_from(FaceCluster)) == 0
+
+
+def test_delta_delete_removes_derived_artifact_files(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f2"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f2"]
+    store = ArtifactStore(
+        settings.derived_root, max_bytes=settings.artifact_max_bytes
+    )
+    record = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"derived-thumbnail",
+        suffix=".jpg",
+        generation="gen-delete",
+    )
+    db_session.add(
+        MediaArtifact(item_id=item.id, kind="thumbnail", path=record.relpath)
+    )
+    db_session.commit()
+    assert record.path.exists()
+
+    fake_source.delete("drive-main", "f2")
+    stats = service.sync_delta("drive-main")
+    assert stats.enqueued == 0
+    assert _items(db_session)["f2"].status == "deleted"
+    assert not record.path.exists()
+    assert store.list_item(item.id) == []
+
+
+def test_cleanup_orphan_artifacts_preserves_referenced_and_skips_locked(
+    db_session, engine, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    from app.worker.cleanup import cleanup_orphan_artifacts
+    from app.worker.pipeline import _advisory_key
+
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    store = ArtifactStore(
+        settings.derived_root, max_bytes=settings.artifact_max_bytes
+    )
+    referenced = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"referenced",
+        suffix=".jpg",
+        generation="keep-gen",
+    )
+    orphan = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"orphan",
+        suffix=".jpg",
+        generation="drop-gen",
+    )
+    legacy_referenced = store.save_bytes(
+        item.id, "poster", b"legacy-referenced", suffix=".jpg"
+    )
+    db_session.add_all(
+        [
+            MediaArtifact(
+                item_id=item.id, kind="thumbnail", path=referenced.relpath
+            ),
+            MediaArtifact(
+                item_id=item.id, kind="poster", path=legacy_referenced.relpath
+            ),
+        ]
+    )
+    db_session.commit()
+
+    stats = cleanup_orphan_artifacts(db_session, store, item_ids=[str(item.id)])
+    assert referenced.path.exists()
+    assert legacy_referenced.path.exists()
+    assert not orphan.path.exists()
+    assert stats.generations_kept_referenced == 1
+    assert stats.generations_removed == 1
+    second = cleanup_orphan_artifacts(db_session, store, item_ids=[item.id])
+    assert second.generations_removed == 0
+
+    locked = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"locked",
+        suffix=".jpg",
+        generation="locked-gen",
+    )
+    key = _advisory_key("artifact-generation", item.id, "locked-gen")
+    with engine.connect() as conn:
+        conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": key})
+        conn.commit()
+        try:
+            locked_stats = cleanup_orphan_artifacts(
+                db_session, store, item_ids=[item.id]
+            )
+            assert locked.path.exists()
+            assert locked_stats.generations_skipped_locked == 1
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+            conn.commit()
+    unlocked_stats = cleanup_orphan_artifacts(
+        db_session, store, item_ids=[item.id]
+    )
+    assert not locked.path.exists()
+    assert unlocked_stats.generations_removed == 1
+
+
+def test_cleanup_orphan_artifacts_skips_active_burst_and_rejects_traversal(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    from app.worker.cleanup import cleanup_orphan_artifacts
+
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    store = ArtifactStore(
+        settings.derived_root, max_bytes=settings.artifact_max_bytes
+    )
+    burst_job = Job(
+        type="index_media",
+        payload_json={"drive_file_id": item.drive_file_id},
+        dedupe_key="index_media:f1:1",
+        status="running",
+        attempts=1,
+        max_attempts=3,
+    )
+    db_session.add(burst_job)
+    db_session.commit()
+    generation = f"burst-{burst_job.id.hex}-{burst_job.attempts}"
+    burst_record = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"in-flight-burst",
+        suffix=".jpg",
+        generation=generation,
+    )
+    stats = cleanup_orphan_artifacts(db_session, store, item_ids=[item.id])
+    assert burst_record.path.exists()
+    assert stats.generations_skipped_active == 1
+
+    burst_job.status = "failed"
+    db_session.commit()
+    after = cleanup_orphan_artifacts(db_session, store, item_ids=[item.id])
+    assert not burst_record.path.exists()
+    assert after.generations_removed == 1
+
+    outside = settings.derived_root.parent / "original-keep.jpg"
+    outside.write_bytes(b"original")
+    unrelated_dir = settings.derived_root / "not-a-uuid"
+    unrelated_dir.mkdir(parents=True, exist_ok=True)
+    unrelated_file = unrelated_dir / "keep.bin"
+    unrelated_file.write_bytes(b"keep")
+    with pytest.raises(ArtifactValidationError):
+        cleanup_orphan_artifacts(db_session, store, item_ids=["../escape"])
+    cleanup_orphan_artifacts(db_session, store, item_ids=None)
+    assert outside.exists()
+    assert unrelated_file.exists()
+
+
+def test_drive_sync_loop_run_once_sweeps_orphan_artifacts(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    store = ArtifactStore(
+        settings.derived_root, max_bytes=settings.artifact_max_bytes
+    )
+    orphan = store.save_bytes(
+        item.id,
+        "thumbnail",
+        b"orphan",
+        suffix=".jpg",
+        generation="loop-orphan",
+    )
+    assert orphan.path.exists()
+    loop = DriveSyncLoop(
+        settings,
+        source=fake_source,
+        queue_factory=lambda db: queue,
+        poll_seconds=0.05,
+    )
+    loop.run_once()
+    assert not orphan.path.exists()
 
 
 class _FakeRequest:

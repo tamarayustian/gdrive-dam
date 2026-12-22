@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import shutil
 import subprocess
 import threading
@@ -29,8 +30,11 @@ from app.models import (
     AutoAnnotation,
     ChangeEvent,
     DriveItem,
+    FaceCluster,
+    FaceClusterMember,
     FaceObservation,
     Job,
+    MasterEntity,
     MediaArtifact,
     Role,
     User,
@@ -2095,6 +2099,96 @@ def test_burst_concurrent_invalid_complete_does_not_delete_committed_generation(
     _assert_committed_generation_preserved(
         db_session, store, item.id, path, committed_bytes
     )
+
+
+def test_burst_complete_clusters_candidate_faces_without_auto_naming(
+    client: TestClient, db_session: Session, settings: Settings
+) -> None:
+    item, job = _seed_item_and_job(
+        db_session, settings, file_id="drive-face-cluster-1"
+    )
+    lease = _lease(client, settings.burst_shared_token).json()
+    worker_id = lease["worker_id"]
+    headers = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: worker_id,
+    }
+    upload = client.put(
+        f"/internal/burst/jobs/{job.id}/artifacts/thumbnail/thumbnail.jpg",
+        headers=headers,
+        content=b"derived-thumb",
+    )
+    assert upload.status_code == 200
+    path = upload.json()["path"]
+
+    vec_a = [1.0] + [0.0] * 511
+    vec_near = [0.9, math.sqrt(1.0 - 0.9 * 0.9)] + [0.0] * 510
+    vec_b = [0.0, 1.0] + [0.0] * 510
+
+    def face(
+        x: float, *, score: float = 0.92, embedding: list[float]
+    ) -> dict[str, Any]:
+        return {
+            "frame_time_s": None,
+            "bbox_json": {"x": x, "y": 0.1, "w": 0.15, "h": 0.15},
+            "det_score": score,
+            "embedding": embedding,
+            "model": "local/face-embedding",
+        }
+
+    payload = _complete_payload(
+        item.drive_file_id,
+        path,
+        faces=[
+            face(0.05, embedding=vec_a),
+            face(0.25, embedding=vec_near),
+            face(0.45, embedding=vec_b),
+            face(0.65, score=0.2, embedding=vec_a),
+        ],
+    )
+    response = client.post(
+        f"/internal/burst/jobs/{job.id}/complete",
+        headers=headers,
+        json=payload,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["job"]["result"]["face_count"] == 4
+
+    db_session.expire_all()
+    observations = list(
+        db_session.scalars(
+            select(FaceObservation).where(FaceObservation.item_id == item.id)
+        ).all()
+    )
+    assert len(observations) == 4
+    by_x = {round(float(obs.bbox_json["x"]), 3): obs for obs in observations}
+    clusters = list(db_session.scalars(select(FaceCluster)).all())
+    assert len(clusters) == 2
+    assert all(c.status == "candidate" for c in clusters)
+    assert all(c.entity_id is None and c.suggested_entity_id is None for c in clusters)
+    assert all(c.created_by_id is None for c in clusters)
+    members = list(db_session.scalars(select(FaceClusterMember)).all())
+    assert len(members) == 3
+    cluster_by_observation = {
+        member.observation_id: member.cluster_id for member in members
+    }
+    assert cluster_by_observation[by_x[0.05].id] == cluster_by_observation[by_x[0.25].id]
+    assert cluster_by_observation[by_x[0.45].id] != cluster_by_observation[by_x[0.05].id]
+    assert by_x[0.65].id not in cluster_by_observation
+    assert db_session.scalar(select(func.count()).select_from(ChangeEvent)) == 0
+    assert db_session.scalar(select(func.count()).select_from(MasterEntity)) == 0
+    assert db_session.scalar(select(func.count()).select_from(AudienceLink)) == 0
+
+    # Idempotent retry does not duplicate clusters or memberships.
+    retry = client.post(
+        f"/internal/burst/jobs/{job.id}/complete",
+        headers=headers,
+        json=payload,
+    )
+    assert retry.status_code == 200 and retry.json()["idempotent"] is True
+    db_session.expire_all()
+    assert db_session.scalar(select(func.count()).select_from(FaceCluster)) == 2
+    assert db_session.scalar(select(func.count()).select_from(FaceClusterMember)) == 3
 
 
 def test_burst_worker_malformed_lease_fails_job_and_cleans_scratch(

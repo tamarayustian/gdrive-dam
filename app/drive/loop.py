@@ -13,6 +13,8 @@ from app.db import get_engine
 from app.drive.base import DriveSource
 from app.drive.google import GoogleDriveSource
 from app.drive.sync import DatabaseJobQueue, SyncService, SyncStats
+from app.worker.artifacts import ArtifactStore
+from app.worker.cleanup import cleanup_orphan_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +77,23 @@ class DriveSyncLoop:
                     self._queue_factory(db),
                     settings=self.settings,
                 )
-                return service.run_poll_step()
+                summary = service.run_poll_step()
+                try:
+                    cleanup_orphan_artifacts(
+                        db,
+                        ArtifactStore(
+                            self.settings.derived_root,
+                            max_bytes=self.settings.artifact_max_bytes,
+                        ),
+                        settings=self.settings,
+                    )
+                except Exception:
+                    logger.exception("orphan derived artifact sweep failed")
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                return summary
             except Exception:
                 db.rollback()
                 raise

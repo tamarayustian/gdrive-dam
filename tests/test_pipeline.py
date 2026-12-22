@@ -25,9 +25,13 @@ from app.config import Settings
 from app.drive.base import DriveItemInfo
 from app.models import (
     AutoAnnotation,
+    ChangeEvent,
     DriveItem,
+    FaceCluster,
+    FaceClusterMember,
     FaceObservation,
     Job,
+    MasterEntity,
     MediaArtifact,
     utcnow,
 )
@@ -1924,6 +1928,164 @@ def test_oversized_proxy_is_permanent_failure_and_cleans_up(
     assert _derived_files(settings) == []
     assert not temp_root.exists()
     assert fake_drive.streams[0].was_closed is True
+
+
+def test_pipeline_clusters_candidate_faces_with_quality_gates(
+    db_session: Session,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _block_network(monkeypatch)
+    vec_a = [1.0] + [0.0] * 511
+    vec_near = [0.9, math.sqrt(1.0 - 0.9 * 0.9)] + [0.0] * 510
+    vec_b = [0.0, 1.0] + [0.0] * 510
+
+    def detection(
+        x: float,
+        y: float,
+        *,
+        w: float = 0.2,
+        h: float = 0.2,
+        score: float = 0.93,
+        embedding: list[float],
+    ) -> FaceDetection:
+        return FaceDetection(bbox=(x, y, w, h), score=score, embedding=embedding)
+
+    analyzer = FakeAnalyzer(
+        caption="group photo",
+        detections=[
+            detection(0.1, 0.1, embedding=vec_a),
+            detection(0.4, 0.1, embedding=vec_near),
+            detection(0.7, 0.1, embedding=vec_b),
+            detection(0.1, 0.5, score=0.2, embedding=vec_a),
+            detection(0.4, 0.5, w=0.01, h=0.01, embedding=vec_a),
+        ],
+    )
+    jpg = make_jpeg()
+    item, job = _seed_drive_item(db_session, jpg, "face-cluster-1")
+    fake_drive.add("face-cluster-1", jpg)
+    result = process_media(
+        job,
+        _make_ctx(
+            db_session,
+            fake_drive,
+            analyzer,
+            artifact_store,
+            settings,
+            temp_root=tmp_path / "cluster-temp",
+        ),
+    )
+    assert result is not None and result.face_count == 5
+
+    observations = list(
+        db_session.scalars(
+            select(FaceObservation).where(FaceObservation.item_id == item.id)
+        ).all()
+    )
+    assert len(observations) == 5
+    by_xy = {
+        (round(float(obs.bbox_json["x"]), 3), round(float(obs.bbox_json["y"]), 3)): obs
+        for obs in observations
+    }
+    clusters = list(db_session.scalars(select(FaceCluster)).all())
+    assert len(clusters) == 2
+    assert all(c.status == "candidate" for c in clusters)
+    assert all(c.entity_id is None for c in clusters)
+    assert all(c.suggested_entity_id is None for c in clusters)
+    assert all(c.created_by_id is None for c in clusters)
+
+    members = list(db_session.scalars(select(FaceClusterMember)).all())
+    assert len(members) == 3
+    cluster_by_observation = {
+        member.observation_id: member.cluster_id for member in members
+    }
+    similar = by_xy[(0.1, 0.1)].id
+    near = by_xy[(0.4, 0.1)].id
+    dissimilar = by_xy[(0.7, 0.1)].id
+    low_score = by_xy[(0.1, 0.5)].id
+    tiny = by_xy[(0.4, 0.5)].id
+    assert cluster_by_observation[similar] == cluster_by_observation[near]
+    assert cluster_by_observation[dissimilar] != cluster_by_observation[similar]
+    assert low_score not in cluster_by_observation
+    assert tiny not in cluster_by_observation
+
+    # Clustering is automatic/internal: no events, names, tags or entities.
+    assert db_session.scalar(select(func.count()).select_from(ChangeEvent)) == 0
+    assert db_session.scalar(select(func.count()).select_from(MasterEntity)) == 0
+
+    # People review sees the unnamed candidate clusters.
+    from app.models import User
+    from app.services.entities import list_face_clusters
+
+    actor = User(
+        email="cluster-reviewer@example.org",
+        role="regular_member",
+        status="active",
+        approved_at=utcnow(),
+    )
+    db_session.add(actor)
+    db_session.flush()
+    listed = list_face_clusters(db_session, actor)
+    assert len(listed) == 2
+    assert all(entry["status"] == "candidate" for entry in listed)
+    assert all(entry["entity_id"] is None for entry in listed)
+    assert all(entry["entity_name"] is None for entry in listed)
+
+
+def test_pipeline_reprocess_reaps_stale_candidate_clusters(
+    db_session: Session,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _block_network(monkeypatch)
+    jpg = make_jpeg()
+    item, job = _seed_drive_item(db_session, jpg, "face-reprocess-1")
+    fake_drive.add("face-reprocess-1", jpg)
+    ctx = _make_ctx(
+        db_session,
+        fake_drive,
+        FakeAnalyzer(
+            caption="reprocess",
+            detections=[_face_detection()],
+        ),
+        artifact_store,
+        settings,
+        temp_root=tmp_path / "reprocess-cluster-temp",
+    )
+    first = process_media(job, ctx)
+    assert first is not None
+    first_obs_ids = set(
+        db_session.scalars(
+            select(FaceObservation.id).where(FaceObservation.item_id == item.id)
+        ).all()
+    )
+    first_cluster_ids = set(db_session.scalars(select(FaceCluster.id)).all())
+    assert first_obs_ids and len(first_cluster_ids) == 1
+
+    second = process_media(job, ctx)
+    assert second is not None
+    db_session.expire_all()
+    second_obs_ids = set(
+        db_session.scalars(
+            select(FaceObservation.id).where(FaceObservation.item_id == item.id)
+        ).all()
+    )
+    assert second_obs_ids and second_obs_ids.isdisjoint(first_obs_ids)
+    clusters = list(db_session.scalars(select(FaceCluster)).all())
+    assert len(clusters) == 1
+    assert clusters[0].status == "candidate"
+    assert clusters[0].id not in first_cluster_ids
+    assert clusters[0].entity_id is None
+    members = list(db_session.scalars(select(FaceClusterMember)).all())
+    assert len(members) == 1
+    assert members[0].observation_id in second_obs_ids
+    assert db_session.scalar(select(func.count()).select_from(ChangeEvent)) == 0
 
 
 def test_video_proxy_timeout_is_classified_as_invalid_media(

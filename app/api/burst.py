@@ -50,6 +50,7 @@ from app.models import (
     MediaArtifact,
     utcnow,
 )
+from app.services.face_clustering import assign_candidate_clusters
 from app.worker.analyzer import validate_embedding
 from app.worker.artifacts import (
     ALLOWED_KINDS,
@@ -1143,17 +1144,21 @@ def complete_job(
                         prompt_version=annotation["prompt_version"],
                     )
                 )
+            face_rows: list[FaceObservation] = []
             for face in parsed["faces"]:
-                db.add(
-                    FaceObservation(
-                        item_id=locked_item.id,
-                        frame_time_s=face["frame_time_s"],
-                        bbox_json=face["bbox_json"],
-                        det_score=face["det_score"],
-                        embedding=face["embedding"],
-                        model=face["model"],
-                    )
+                face_row = FaceObservation(
+                    item_id=locked_item.id,
+                    frame_time_s=face["frame_time_s"],
+                    bbox_json=face["bbox_json"],
+                    det_score=face["det_score"],
+                    embedding=face["embedding"],
+                    model=face["model"],
                 )
+                db.add(face_row)
+                face_rows.append(face_row)
+            db.flush()
+            if face_rows:
+                assign_candidate_clusters(db, face_rows, settings=settings)
             locked_item.capture_time = parsed["capture_time"]
             locked_item.capture_time_source = parsed["capture_time_source"]
             locked_item.media_type = parsed["media_type"]

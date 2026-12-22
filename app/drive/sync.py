@@ -26,6 +26,7 @@ queued/running jobs for the target revision are reused.
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Protocol
@@ -41,6 +42,12 @@ from app.drive.base import (
     DriveTokenExpired,
     is_token_expired_error,
 )
+from app.services.face_clustering import (
+    purge_face_cluster_memberships_for_item,
+    reap_empty_candidate_clusters,
+)
+from app.worker.artifacts import ArtifactStore
+from app.worker.cleanup import cleanup_orphan_artifacts
 from app.worker.queue import JobQueue as WorkerJobQueue
 from app.models import (
     AutoAnnotation,
@@ -146,6 +153,7 @@ class _SyncContext:
     items: dict[str, DriveItem | None] = field(default_factory=dict)
     pending: dict[str, tuple[dict[str, Any], str]] = field(default_factory=dict)
     pending_keys: set[str] = field(default_factory=set)
+    deleted_item_ids: set[uuid.UUID] = field(default_factory=set)
 
 
 class SyncService:
@@ -163,11 +171,13 @@ class SyncService:
         *,
         settings: Settings | None = None,
         drive_ids: Iterable[str] | None = None,
+        artifacts: ArtifactStore | None = None,
     ) -> None:
         self.db = db
         self.source = source
         self.queue: JobQueue = queue if queue is not None else DatabaseJobQueue(db)
         self.settings = settings
+        self.artifacts = artifacts
         self._drive_ids = list(drive_ids) if drive_ids is not None else None
 
     # Configuration --------------------------------------------------------
@@ -212,22 +222,58 @@ class SyncService:
         """Delete stale derived rows for an item inside the current transaction."""
         if item.id is None:
             return
+        purge_face_cluster_memberships_for_item(self.db, item.id)
         for model in (AutoAnnotation, FaceObservation, MediaArtifact):
             self.db.execute(delete(model).where(model.item_id == item.id))
+        reap_empty_candidate_clusters(self.db)
         item.visual_embedding = None
         item.model_versions_json = None
         item.indexed_at = None
         item.last_error = None
 
-    def _mark_item_deleted(self, item: DriveItem) -> None:
+    def _mark_item_deleted(self, ctx: _SyncContext, item: DriveItem) -> None:
         self._purge_derived(item)
         item.status = DriveItemStatus.deleted.value
+        if item.id is not None:
+            ctx.deleted_item_ids.add(item.id)
 
     def _mark_deleted(self, ctx: _SyncContext, file_id: str) -> None:
         item = self._get_item(ctx, file_id)
         if item is not None:
-            self._mark_item_deleted(item)
+            self._mark_item_deleted(ctx, item)
         self._cancel_pending(ctx, file_id)
+
+    def _artifact_store(self) -> ArtifactStore | None:
+        if self.artifacts is not None:
+            return self.artifacts
+        if self.settings is None:
+            return None
+        return ArtifactStore(
+            self.settings.derived_root,
+            max_bytes=self.settings.artifact_max_bytes,
+        )
+
+    def _cleanup_deleted_artifacts(self, item_ids: set[uuid.UUID]) -> None:
+        if not item_ids:
+            return
+        store = self._artifact_store()
+        if store is None:
+            return
+        try:
+            cleanup_orphan_artifacts(
+                self.db,
+                store,
+                settings=self.settings,
+                item_ids=sorted(str(item_id) for item_id in item_ids),
+            )
+        except Exception:
+            logger.exception(
+                "failed to clean orphan derived artifacts after sync deletion"
+            )
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
 
     def _request_index_job(
         self,
@@ -385,7 +431,7 @@ class SyncService:
         ).all()
         for row in rows:
             if row.drive_file_id not in seen_file_ids:
-                self._mark_item_deleted(row)
+                self._mark_item_deleted(ctx, row)
                 self._cancel_pending(ctx, row.drive_file_id)
 
     def _flush_pending(self, ctx: _SyncContext) -> int:
@@ -450,6 +496,7 @@ class SyncService:
         except Exception:
             self.db.rollback()
             raise
+        self._cleanup_deleted_artifacts(ctx.deleted_item_ids)
 
         skipped = max(scanned - enqueued, 0)
         return SyncStats(
@@ -529,6 +576,7 @@ class SyncService:
         except Exception:
             self.db.rollback()
             raise
+        self._cleanup_deleted_artifacts(ctx.deleted_item_ids)
 
         skipped = max(scanned - enqueued, 0)
         return SyncStats(

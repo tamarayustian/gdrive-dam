@@ -559,6 +559,9 @@ def test_settings_defaults_and_env_parsing(monkeypatch: pytest.MonkeyPatch, tmp_
     assert defaults.drive_ids == []
     assert isinstance(defaults.derived_root, Path)
     assert defaults.google_service_account_file is None
+    assert defaults.face_cluster_similarity_threshold == 0.6
+    assert defaults.face_cluster_min_score == 0.6
+    assert defaults.face_cluster_min_bbox_fraction == 0.02
     for attr in (
         "database_url",
         "derived_root",
@@ -590,6 +593,49 @@ def test_settings_defaults_and_env_parsing(monkeypatch: pytest.MonkeyPatch, tmp_
         assert loaded.thumbnail_max_px == 320
         assert loaded.session_secret == "env-secret"
         assert loaded.burst_shared_token == "env-burst"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_settings_face_cluster_ranges_and_empty_env_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for kwargs in (
+        {"face_cluster_similarity_threshold": 0.0},
+        {"face_cluster_similarity_threshold": 1.01},
+        {"face_cluster_similarity_threshold": float("nan")},
+        {"face_cluster_min_score": -0.01},
+        {"face_cluster_min_score": 1.01},
+        {"face_cluster_min_score": float("inf")},
+        {"face_cluster_min_bbox_fraction": -0.01},
+        {"face_cluster_min_bbox_fraction": 1.01},
+        {"face_cluster_min_bbox_fraction": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, **kwargs)
+
+    parsed = Settings(
+        _env_file=None,
+        face_cluster_similarity_threshold=0.72,
+        face_cluster_min_score=0.55,
+        face_cluster_min_bbox_fraction=0.05,
+    )
+    assert parsed.face_cluster_similarity_threshold == 0.72
+    assert parsed.face_cluster_min_score == 0.55
+    assert parsed.face_cluster_min_bbox_fraction == 0.05
+
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
+    monkeypatch.setenv("BURST_SCRATCH_ROOT", "   ")
+    monkeypatch.setenv("GOOGLE_REDIRECT_URI", "")
+    try:
+        get_settings.cache_clear()
+        loaded = get_settings()
+        assert loaded.google_service_account_file is None
+        assert loaded.burst_scratch_root is None
+        assert (
+            loaded.google_redirect_uri
+            == "http://localhost:8000/auth/google/callback"
+        )
     finally:
         get_settings.cache_clear()
 

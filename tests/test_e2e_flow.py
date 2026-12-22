@@ -42,6 +42,7 @@ from app.models import (
     DriveItem,
     DriveItemStatus,
     FaceCluster,
+    FaceClusterMember,
     FaceObservation,
     ItemTag,
     Job,
@@ -978,9 +979,17 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
     assert red.media_type == "photo" and video.media_type == "video"
 
     # Automatic captions/embeddings/faces with zero manual tags or mappings.
+    # Detected faces are grouped into unnamed candidate clusters only.
     assert db_session.scalar(select(func.count()).select_from(ItemTag)) == 0
     assert db_session.scalar(select(func.count()).select_from(MasterEntity)) == 0
-    assert db_session.scalar(select(func.count()).select_from(FaceCluster)) == 0
+    assert db_session.scalar(select(func.count()).select_from(ChangeEvent)) == 0
+    clusters = list(db_session.scalars(select(FaceCluster)).all())
+    assert clusters
+    assert all(cluster.status == "candidate" for cluster in clusters)
+    assert all(cluster.entity_id is None for cluster in clusters)
+    assert all(cluster.suggested_entity_id is None for cluster in clusters)
+    assert all(cluster.created_by_id is None for cluster in clusters)
+    total_observations = 0
     for item in (red, blue, green, video):
         assert item.indexed_at is not None
         assert item.visual_embedding is not None
@@ -994,6 +1003,11 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
         ).all()
         assert faces
         assert all(len(list(face.embedding)) == FACE_EMBEDDING_DIM for face in faces)
+        total_observations += len(faces)
+    assert (
+        db_session.scalar(select(func.count()).select_from(FaceClusterMember))
+        == total_observations
+    )
     assert [(a.description) for a in db_session.scalars(
         select(AutoAnnotation).where(AutoAnnotation.item_id == red.id)
     ).all()] == ["choir singing at Sunday worship service"]
@@ -1062,10 +1076,21 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
         "choir singing at Sunday worship service"
     )
     assert detail_body["annotations"][0]["advisory"] is True
-    # No auto face naming: faces exist but remain unnamed and unclustered.
+    # No auto face naming: candidates are unnamed and never matched as people.
     assert detail_body["faces"]
     assert all(face["confirmed_person"] is None for face in detail_body["faces"])
+    assert all(face["cluster_status"] == "candidate" for face in detail_body["faces"])
     assert detail_body["people"] == []
+    clusters_response = client.get("/api/people/clusters", headers=regular.headers)
+    assert clusters_response.status_code == 200
+    people_clusters = clusters_response.json()["clusters"]
+    assert people_clusters
+    assert all(entry["status"] == "candidate" for entry in people_clusters)
+    assert all(entry["entity_id"] is None for entry in people_clusters)
+    assert all(entry["entity_name"] is None for entry in people_clusters)
+    assert all(
+        entry["face_count"] >= 1 for entry in people_clusters
+    )
     thumbnail = client.get(f"/api/items/{red.id}/thumbnail")
     assert thumbnail.status_code == 200
     assert thumbnail.headers["content-type"].startswith("image/jpeg")
@@ -1101,7 +1126,8 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
         str(new_item.id)
     ]
 
-    # Trashing through delta removes it from search and media access at once.
+    # Trashing through delta removes it from search, media access and derived
+    # artifact files at once.
     e2e.drive.trash("drive-new")
     trash_stats, trash_results = delta_sync_and_process(db_session, e2e, settings)
     assert trash_stats.scanned == 1 and trash_stats.enqueued == 0
@@ -1109,6 +1135,8 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
     new_item = item_by_file_id(db_session, "drive-new")
     assert new_item.status == "deleted"
     assert new_item.visual_embedding is None
+    assert e2e.artifacts.list_item(new_item.id) == []
+    assert not (settings.derived_root / str(new_item.id)).exists()
     assert db_session.scalar(
         select(func.count())
         .select_from(AutoAnnotation)
@@ -1145,6 +1173,8 @@ def test_e2e_drive_ingest_search_delta_and_derived_only(
     assert delta_delete_results == []
     to_delete = item_by_file_id(db_session, "drive-delete")
     assert to_delete.status == "deleted"
+    assert e2e.artifacts.list_item(to_delete.id) == []
+    assert not (settings.derived_root / str(to_delete.id)).exists()
     assert (
         client.post(
             "/api/search",
@@ -1227,11 +1257,19 @@ def test_e2e_regular_member_contributions_and_denials(
     assert client.get("/api/entities").status_code == 200
     assert client.get("/api/people/clusters").status_code == 200
     assert client.get("/api/history").status_code == 200
-    # Indexing never auto-created names/entities/clusters.
+    # Indexing creates unnamed candidate clusters but never names/entities.
     assert client.get("/api/entities").json()["entities"] == []
+    clusters_body = client.get(
+        "/api/people/clusters", headers=regular.headers
+    ).json()["clusters"]
+    assert clusters_body
+    assert all(entry["status"] == "candidate" for entry in clusters_body)
+    assert all(entry["entity_id"] is None for entry in clusters_body)
+    assert all(entry["entity_name"] is None for entry in clusters_body)
     detail = item_view(client, red.id)
     assert detail["people"] == [] and detail["faces"]
     assert all(face["confirmed_person"] is None for face in detail["faces"])
+    assert all(face["cluster_status"] == "candidate" for face in detail["faces"])
 
     # Regular member creates speaker/group/person master mappings immediately.
     def create_entity(kind: str, name: str) -> dict[str, Any]:
@@ -1248,6 +1286,15 @@ def test_e2e_regular_member_contributions_and_denials(
     speaker = create_entity("speaker", "Pastor Lee")
     youth = create_entity("ministry_group", "Youth Group")
     youth2 = create_entity("ministry_group", "Youth Fellowship")
+
+    # Unnamed candidate face clusters are never matched by confirmed person filters.
+    unmatched_person = client.post(
+        "/api/search",
+        json={"person_ids": [alice["id"]], "per_page": 100},
+        headers=regular.headers,
+    )
+    assert unmatched_person.status_code == 200
+    assert unmatched_person.json()["total"] == 0
 
     # Bulk tags event/action/person over a selection.
     tag_response = client.post(

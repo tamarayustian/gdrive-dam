@@ -13,6 +13,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BURST_TOKEN_HEADER = "X-Burst-Token"
 BURST_WORKER_HEADER = "X-Burst-Worker-Id"
+DEFAULT_GOOGLE_REDIRECT_URI = "http://localhost:8000/auth/google/callback"
 
 
 class Settings(BaseSettings):
@@ -36,7 +37,7 @@ class Settings(BaseSettings):
 
     google_client_id: str = ""
     google_client_secret: str = ""
-    google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
+    google_redirect_uri: str = DEFAULT_GOOGLE_REDIRECT_URI
     drive_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
     google_service_account_file: Path | None = None
     google_drive_access_token: str = ""
@@ -49,6 +50,13 @@ class Settings(BaseSettings):
     burst_request_timeout_seconds: float = 60.0
     burst_api_url: str = ""
     session_secret: str = ""
+
+    # Automatic candidate face clustering (local embeddings only). Faces are
+    # grouped into unnamed candidate clusters during indexing; observations
+    # below these quality gates stay inspectable but are not suggested.
+    face_cluster_similarity_threshold: float = 0.6
+    face_cluster_min_score: float = 0.6
+    face_cluster_min_bbox_fraction: float = 0.02
 
     # Deployment/ops settings (used by scripts and production configuration).
     allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
@@ -106,11 +114,21 @@ class Settings(BaseSettings):
             return [part.strip() for part in raw.split(",") if part.strip()]
         return value
 
-    @field_validator("burst_scratch_root", mode="before")
+    @field_validator("google_service_account_file", "burst_scratch_root", mode="before")
     @classmethod
-    def _empty_scratch_root(cls, value: object) -> object:
+    def _empty_optional_path(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("google_redirect_uri", mode="before")
+    @classmethod
+    def _default_redirect_uri(cls, value: object) -> object:
+        if value is None:
+            return DEFAULT_GOOGLE_REDIRECT_URI
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or DEFAULT_GOOGLE_REDIRECT_URI
         return value
 
     @field_validator("allowed_hosts", mode="before")
@@ -152,6 +170,48 @@ class Settings(BaseSettings):
     def _nonnegative_ops_limits(cls, value: float) -> float:
         if isinstance(value, bool) or value < 0:
             raise ValueError("operational limits must be non-negative")
+        return value
+
+    @field_validator("face_cluster_similarity_threshold")
+    @classmethod
+    def _valid_face_cluster_similarity(cls, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not math.isfinite(value)
+            or value <= 0.0
+            or value > 1.0
+        ):
+            raise ValueError(
+                "face_cluster_similarity_threshold must be finite and within (0, 1]"
+            )
+        return value
+
+    @field_validator("face_cluster_min_score")
+    @classmethod
+    def _valid_face_cluster_min_score(cls, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not math.isfinite(value)
+            or value < 0.0
+            or value > 1.0
+        ):
+            raise ValueError(
+                "face_cluster_min_score must be finite and within [0, 1]"
+            )
+        return value
+
+    @field_validator("face_cluster_min_bbox_fraction")
+    @classmethod
+    def _valid_face_cluster_min_bbox(cls, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not math.isfinite(value)
+            or value < 0.0
+            or value > 1.0
+        ):
+            raise ValueError(
+                "face_cluster_min_bbox_fraction must be finite and within [0, 1]"
+            )
         return value
 
     @field_validator("burst_poll_seconds", "burst_request_timeout_seconds")
