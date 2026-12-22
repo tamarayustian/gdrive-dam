@@ -63,8 +63,39 @@ Apply migrations to the dev database:
 - `BURST_SHARED_TOKEN`, `SESSION_SECRET` — required in deployment
 - `MODEL_EMBEDDING_ID`, `MODEL_EMBEDDING_VERSION`, `MODEL_CAPTION_ID`,
   `MODEL_CAPTION_PROMPT_VERSION`, `MODEL_FACE_ID`, `MODEL_FACE_VERSION`,
-  `MODEL_DEVICE` — local model identifiers/versions (no external AI calls)
+  `MODEL_DEVICE` — local model identifiers/versions (no external AI calls).
+  `LocalModelAnalyzer` loads models from local paths/HF cache with
+  `HF_HUB_OFFLINE=1`/`TRANSFORMERS_OFFLINE=1` and `local_files_only=True`,
+  refuses URL/external-endpoint IDs, and fails closed with a configuration
+  error when local model files/dependencies are missing. Provision model files
+  (and `torch`/`transformers`, optional `insightface`/`Pillow`) in the
+  deployment image before enabling analysis; unit tests use `FakeAnalyzer` and
+  never download weights.
 - `EMBEDDING_DIM=512`, `FACE_EMBEDDING_DIM=512`, `THUMBNAIL_MAX_PX=480`,
   `PROXY_MAX_HEIGHT=720`
+- `JOB_STALE_SECONDS=1800` — stale running lease threshold for job reclaim
+- `JOB_RETRY_BACKOFF_SECONDS=60,300,1800` — retry backoff schedule (comma list
+  or JSON list)
+- `ARTIFACT_MAX_BYTES=104857600` — maximum size for a derived artifact
+  (thumbnails/posters/sampled frames/video proxies only; originals are never
+  stored by the app)
+
+## Worker interfaces
+
+`app/worker/` provides the indexing building blocks used by later tasks:
+
+- `queue.JobQueue(db)` — PostgreSQL job queue with idempotent dedupe keys,
+  `FOR UPDATE SKIP LOCKED` claims, retry backoff, stale lease reclaim and
+  retained terminal failures. `enqueue` participates in the caller's
+  transaction; `claim`/`complete`/`fail` commit their own transaction.
+- `artifacts.ArtifactStore(root)` — derived-only atomic artifact store
+  (`<item_id>/<kind>/...`) with path traversal guards, allowed kind/suffix
+  validation, size limits, `open`/`read_bytes`/`exists`/`list_item`/`kinds`
+  and `delete_item` cleanup.
+- `analyzer.MediaAnalyzer` — `embed_image`/`embed_text` (512-d normalized),
+  `caption`, `detect_faces`; deterministic `FakeAnalyzer` for tests and
+  lazy/fail-closed `LocalModelAnalyzer(settings)`. `analyzer.ArtifactUpload`/
+  `BurstTransport` define the derived upload/complete/fail protocol for the
+  future burst worker.
 
 The local `docker-compose.yml` credentials are for development/testing only.

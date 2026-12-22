@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     thumbnail_max_px: int = 480
     proxy_max_height: int = 720
 
+    # Worker/queue and derived artifact limits.
+    job_stale_seconds: int = 1800
+    job_retry_backoff_seconds: Annotated[
+        tuple[int, ...], NoDecode
+    ] = (60, 300, 1800)
+    artifact_max_bytes: int = 100 * 1024 * 1024
+
     @field_validator("drive_ids", mode="before")
     @classmethod
     def _parse_drive_ids(cls, value: object) -> object:
@@ -71,6 +78,45 @@ class Settings(BaseSettings):
                     raise ValueError("drive_ids must be a list or comma-separated string")
                 return [str(item).strip() for item in parsed if str(item).strip()]
             return [part.strip() for part in raw.split(",") if part.strip()]
+        return value
+
+    @field_validator("job_retry_backoff_seconds", mode="before")
+    @classmethod
+    def _parse_retry_backoff(cls, value: object) -> object:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return ()
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError(
+                        "job_retry_backoff_seconds must be a list or comma-separated string"
+                    )
+                items = parsed
+            else:
+                items = [part.strip() for part in raw.split(",") if part.strip()]
+            return tuple(int(item) for item in items)
+        if isinstance(value, (list, tuple)):
+            return tuple(int(item) for item in value)
+        raise ValueError(
+            "job_retry_backoff_seconds must be a list or comma-separated string"
+        )
+
+    @field_validator("job_stale_seconds", "artifact_max_bytes")
+    @classmethod
+    def _positive_worker_limits(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("worker limits must be positive")
+        return value
+
+    @field_validator("job_retry_backoff_seconds")
+    @classmethod
+    def _nonnegative_retry_backoff(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(item < 0 for item in value):
+            raise ValueError("job_retry_backoff_seconds must be non-negative")
         return value
 
 

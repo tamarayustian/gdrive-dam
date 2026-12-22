@@ -26,13 +26,11 @@ queued/running jobs for the target revision are reused.
 from __future__ import annotations
 
 import logging
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Protocol
 
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -43,6 +41,7 @@ from app.drive.base import (
     DriveTokenExpired,
     is_token_expired_error,
 )
+from app.worker.queue import JobQueue as WorkerJobQueue
 from app.models import (
     AutoAnnotation,
     DriveItem,
@@ -134,53 +133,12 @@ def _effective_revision(info: DriveItemInfo) -> str:
     return "unknown"
 
 
-class DatabaseJobQueue:
-    """Minimal jobs-table queue using unique dedupe_key ON CONFLICT.
+class DatabaseJobQueue(WorkerJobQueue):
+    """Backwards-compatible concrete jobs queue used by sync.
 
-    Task 4 replaces this with the full JobQueue while keeping the same
-    ``enqueue(type, payload, dedupe_key=..., max_attempts=...)`` contract.
+    This is the Task 4 :class:`app.worker.queue.JobQueue`; sync's enqueue
+    transaction semantics (flush only, caller commits) are preserved.
     """
-
-    def __init__(self, db: Session) -> None:
-        self.db = db
-
-    def enqueue(
-        self,
-        type: str,
-        payload: dict[str, Any],
-        *,
-        dedupe_key: str | None = None,
-        priority: int = 50,
-        max_attempts: int = 3,
-        available_at: datetime | None = None,
-    ) -> Job | None:
-        now = utcnow()
-        job_id = uuid.uuid4()
-        stmt = (
-            pg_insert(Job)
-            .values(
-                id=job_id,
-                type=type,
-                payload_json=payload,
-                dedupe_key=dedupe_key,
-                status=JobStatus.queued.value,
-                priority=priority,
-                attempts=0,
-                max_attempts=max_attempts,
-                available_at=available_at or now,
-                created_at=now,
-                updated_at=now,
-            )
-            .on_conflict_do_nothing(index_elements=["dedupe_key"])
-            .returning(Job.id)
-        )
-        inserted_id = self.db.execute(stmt).scalar_one_or_none()
-        if inserted_id is None:
-            if dedupe_key is None:
-                return None
-            return self.db.scalar(select(Job).where(Job.dedupe_key == dedupe_key))
-        self.db.flush()
-        return self.db.get(Job, inserted_id)
 
 
 @dataclass
