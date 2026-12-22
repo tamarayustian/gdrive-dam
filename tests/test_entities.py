@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -1637,6 +1639,292 @@ def test_auto_candidate_clustering_respects_quality_gates_and_workflow(
     assert db_session.get(FaceCluster, empty_candidate.id) is None
     assert db_session.get(FaceCluster, confirmed.id) is not None
     assert db_session.get(FaceCluster, ignored.id) is not None
+
+
+def _cluster_concurrency_fixture(db_session: Session) -> dict[str, Any]:
+    item_a = make_item(db_session, name="concurrent-a.jpg")
+    item_b = make_item(db_session, name="concurrent-b.jpg")
+    item_other = make_item(db_session, name="concurrent-other.jpg")
+    vec = [1.0] + [0.0] * (FACE_EMBEDDING_DIM - 1)
+
+    def obs(item: DriveItem) -> FaceObservation:
+        row = FaceObservation(
+            item_id=item.id,
+            bbox_json={"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+            det_score=0.95,
+            embedding=vec,
+            model="fake-face-v1",
+        )
+        db_session.add(row)
+        db_session.flush()
+        return row
+
+    candidate = make_cluster(db_session)
+    obs_b = obs(item_b)
+    db_session.add(
+        FaceClusterMember(cluster_id=candidate.id, observation_id=obs_b.id)
+    )
+    alice = make_entity(db_session, name="Concurrent Alice")
+    confirmed = make_cluster(db_session, status="confirmed", entity_id=alice.id)
+    obs_confirmed = obs(item_other)
+    db_session.add(
+        FaceClusterMember(
+            cluster_id=confirmed.id, observation_id=obs_confirmed.id
+        )
+    )
+    ignored = make_cluster(db_session, status="ignored")
+    obs_ignored = obs(item_other)
+    db_session.add(
+        FaceClusterMember(cluster_id=ignored.id, observation_id=obs_ignored.id)
+    )
+    obs_a = obs(item_a)
+    db_session.commit()
+    return {
+        "item_b_id": item_b.id,
+        "obs_a_id": obs_a.id,
+        "obs_b_id": obs_b.id,
+        "candidate_id": candidate.id,
+        "confirmed_id": confirmed.id,
+        "confirmed_obs_id": obs_confirmed.id,
+        "ignored_id": ignored.id,
+        "ignored_obs_id": obs_ignored.id,
+    }
+
+
+def _assert_cluster_concurrency_invariants(
+    db_session: Session, data: dict[str, Any]
+) -> None:
+    db_session.expire_all()
+    obs_a_memberships = list(
+        db_session.scalars(
+            select(FaceClusterMember).where(
+                FaceClusterMember.observation_id == data["obs_a_id"]
+            )
+        ).all()
+    )
+    assert len(obs_a_memberships) == 1
+    member_cluster = db_session.get(
+        FaceCluster, obs_a_memberships[0].cluster_id
+    )
+    assert member_cluster is not None
+    assert member_cluster.status == "candidate"
+    assert member_cluster.entity_id is None
+    assert member_cluster.suggested_entity_id is None
+
+    # No empty candidate clusters survive (reaper leaves confirmed/ignored only).
+    for candidate in db_session.scalars(
+        select(FaceCluster).where(FaceCluster.status == "candidate")
+    ).all():
+        assert (
+            db_session.scalar(
+                select(func.count())
+                .select_from(FaceClusterMember)
+                .where(FaceClusterMember.cluster_id == candidate.id)
+            )
+            > 0
+        )
+
+    confirmed = db_session.get(FaceCluster, data["confirmed_id"])
+    assert confirmed is not None and confirmed.status == "confirmed"
+    assert {
+        row.observation_id
+        for row in db_session.scalars(
+            select(FaceClusterMember).where(
+                FaceClusterMember.cluster_id == data["confirmed_id"]
+            )
+        ).all()
+    } == {data["confirmed_obs_id"]}
+    ignored = db_session.get(FaceCluster, data["ignored_id"])
+    assert ignored is not None and ignored.status == "ignored"
+    assert {
+        row.observation_id
+        for row in db_session.scalars(
+            select(FaceClusterMember).where(
+                FaceClusterMember.cluster_id == data["ignored_id"]
+            )
+        ).all()
+    } == {data["ignored_obs_id"]}
+    assert db_session.scalar(select(func.count()).select_from(ChangeEvent)) == 0
+
+
+def test_concurrent_sync_reap_and_item_clustering_no_cascade_loss(
+    db_session: Session, engine, settings: Settings
+) -> None:
+    from app.drive.sync import SyncService
+    from app.services.face_clustering import assign_candidate_clusters
+
+    data = _cluster_concurrency_fixture(db_session)
+    b_deleted = threading.Event()
+    release_b = threading.Event()
+    a_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_sync_purge() -> None:
+        session = Session(engine, expire_on_commit=False)
+        listener = None
+        try:
+
+            def before_flush(
+                target_session: Session, flush_context: Any, instances: Any
+            ) -> None:
+                if b_deleted.is_set():
+                    return
+                if any(
+                    isinstance(obj, FaceCluster)
+                    and obj.id == data["candidate_id"]
+                    for obj in target_session.deleted
+                ):
+                    b_deleted.set()
+                    release_b.wait(timeout=10)
+
+            event.listen(session, "before_flush", before_flush)
+            listener = before_flush
+            item_b = session.get(DriveItem, data["item_b_id"])
+            service = SyncService(
+                session, SimpleNamespace(), SimpleNamespace()  # type: ignore[arg-type]
+            )
+            service._purge_derived(item_b)  # type: ignore[arg-type]
+            session.commit()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+            session.rollback()
+        finally:
+            if listener is not None:
+                event.remove(session, "before_flush", listener)
+            session.close()
+
+    def run_cluster() -> None:
+        try:
+            assert b_deleted.wait(timeout=10)
+            session = Session(engine, expire_on_commit=False)
+            try:
+                obs = session.get(FaceObservation, data["obs_a_id"])
+                assign_candidate_clusters(session, [obs], settings=settings)
+                session.commit()
+            finally:
+                session.close()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+        finally:
+            a_done.set()
+
+    thread_b = threading.Thread(target=run_sync_purge, name="sync-purge-thread")
+    thread_a = threading.Thread(target=run_cluster, name="cluster-join-thread")
+    thread_b.start()
+    assert b_deleted.wait(timeout=10)
+    thread_a.start()
+    # Pre-fix clustering finishes while the reaper is paused; post-fix it waits
+    # on the shared candidate-cluster transaction lock until the purge commits.
+    a_done.wait(timeout=1.0)
+    release_b.set()
+    thread_b.join(timeout=10)
+    thread_a.join(timeout=10)
+    assert not thread_b.is_alive()
+    assert not thread_a.is_alive()
+    assert errors == []
+    _assert_cluster_concurrency_invariants(db_session, data)
+
+
+def test_concurrent_purge_does_not_remove_just_populated_candidate(
+    db_session: Session, engine, settings: Settings
+) -> None:
+    from app.drive.sync import SyncService
+    from app.services.face_clustering import assign_candidate_clusters
+
+    data = _cluster_concurrency_fixture(db_session)
+    a_inserting = threading.Event()
+    release_a = threading.Event()
+    b_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_cluster() -> None:
+        session = Session(engine, expire_on_commit=False)
+        listener = None
+        try:
+
+            def before_flush(
+                target_session: Session, flush_context: Any, instances: Any
+            ) -> None:
+                if a_inserting.is_set():
+                    return
+                if any(
+                    isinstance(obj, FaceClusterMember)
+                    for obj in target_session.new
+                ):
+                    a_inserting.set()
+                    release_a.wait(timeout=10)
+
+            event.listen(session, "before_flush", before_flush)
+            listener = before_flush
+            obs = session.get(FaceObservation, data["obs_a_id"])
+            assign_candidate_clusters(session, [obs], settings=settings)
+            session.commit()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+            session.rollback()
+        finally:
+            if listener is not None:
+                event.remove(session, "before_flush", listener)
+            session.close()
+
+    def run_sync_purge() -> None:
+        try:
+            assert a_inserting.wait(timeout=10)
+            session = Session(engine, expire_on_commit=False)
+            try:
+                item_b = session.get(DriveItem, data["item_b_id"])
+                service = SyncService(
+                    session,
+                    SimpleNamespace(),
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                )
+                service._purge_derived(item_b)  # type: ignore[arg-type]
+                session.commit()
+            finally:
+                session.close()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+        finally:
+            b_done.set()
+
+    thread_a = threading.Thread(target=run_cluster, name="cluster-insert-thread")
+    thread_b = threading.Thread(target=run_sync_purge, name="sync-reap-thread")
+    thread_a.start()
+    assert a_inserting.wait(timeout=10)
+    thread_b.start()
+    # Pre-fix the reaper sees the candidate as empty (uncommitted new membership
+    # is invisible) and deletes it; post-fix it waits for the cluster commit and
+    # re-checks memberships under the shared lock.
+    b_done.wait(timeout=1.0)
+    release_a.set()
+    thread_a.join(timeout=10)
+    thread_b.join(timeout=10)
+    assert not thread_a.is_alive()
+    assert not thread_b.is_alive()
+    assert errors == []
+
+    db_session.expire_all()
+    candidate = db_session.get(FaceCluster, data["candidate_id"])
+    assert candidate is not None and candidate.status == "candidate"
+    assert db_session.get(FaceObservation, data["obs_b_id"]) is None
+    memberships = list(
+        db_session.scalars(
+            select(FaceClusterMember).where(
+                FaceClusterMember.observation_id == data["obs_a_id"]
+            )
+        ).all()
+    )
+    assert len(memberships) == 1
+    assert memberships[0].cluster_id == data["candidate_id"]
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FaceClusterMember)
+            .where(FaceClusterMember.observation_id == data["obs_b_id"])
+        )
+        == 0
+    )
+    _assert_cluster_concurrency_invariants(db_session, data)
 
 
 def test_rename_updates_stored_entity_tag_labels_facets_and_cluster_bbox_list(

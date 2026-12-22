@@ -23,13 +23,14 @@ creation/id order.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -39,6 +40,51 @@ from app.models import (
     FaceClusterStatus,
     FaceObservation,
 )
+
+# Shared PostgreSQL transaction-scoped advisory lock serializing all candidate
+# face-cluster selection/creation/membership/reaping across items, processes
+# and workers. The lock is released only when the surrounding transaction
+# commits or rolls back, so uncommitted memberships can never be observed as
+# absent by a concurrent reaper.
+#
+# Global lock ordering (never invert):
+#   1. per-generation artifact advisory locks (session-level, separate conn),
+#      when a pipeline/burst job holds them;
+#   2. this candidate-cluster transaction lock;
+#   3. DriveItem row locks (SELECT ... FOR UPDATE / sync item updates);
+#   4. face_cluster / face_cluster_member rows.
+# Callers must acquire the candidate-cluster lock before locking a DriveItem
+# row update or flushing pending item changes in the same transaction.
+CANDIDATE_CLUSTER_LOCK_KEY = int.from_bytes(
+    hashlib.sha256(b"dam:face-cluster-candidates:v1").digest()[:8],
+    "big",
+    signed=True,
+)
+
+
+def _is_postgres(db: Session) -> bool:
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return False
+    return getattr(getattr(bind, "dialect", None), "name", None) == "postgresql"
+
+
+def acquire_candidate_cluster_lock(db: Session) -> None:
+    """Serialize candidate-cluster mutation/reaping within the transaction.
+
+    Uses a transaction-scoped PostgreSQL advisory lock held until the caller
+    commits or rolls back. Autoflush is suppressed while acquiring so callers
+    can lock before flushing pending DriveItem writes (preserving the global
+    lock ordering documented above).
+    """
+    if not _is_postgres(db):
+        return
+    with db.no_autoflush:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": CANDIDATE_CLUSTER_LOCK_KEY},
+        )
 
 
 @dataclass(frozen=True)
@@ -160,6 +206,10 @@ def assign_candidate_clusters(
     ordered = _ordered_observations(observations)
     if not ordered:
         return CandidateClusterSummary(0, 0, 0, 0, 0)
+    # Acquire before flushing/selecting candidate rows or memberships. Any
+    # previous lock holder has committed/rolled back by the time this returns,
+    # so the following selects see its latest cluster/membership state.
+    acquire_candidate_cluster_lock(db)
     db.flush()
 
     observation_ids = [observation.id for observation in ordered if observation.id is not None]
@@ -176,6 +226,7 @@ def assign_candidate_clusters(
             select(FaceCluster)
             .where(FaceCluster.status == FaceClusterStatus.candidate.value)
             .order_by(FaceCluster.created_at.asc(), FaceCluster.id.asc())
+            .execution_options(populate_existing=True)
         ).all()
     )
     cluster_ids = [cluster.id for cluster in candidate_clusters]
@@ -302,7 +353,13 @@ def assign_candidate_clusters(
 def purge_face_cluster_memberships_for_item(
     db: Session, item_id: uuid.UUID
 ) -> int:
-    """Remove cluster memberships for an item's observations before purge."""
+    """Remove cluster memberships for an item's observations before purge.
+
+    Acquires the shared candidate-cluster transaction lock before deleting so
+    membership removal and the following reap cannot interleave with another
+    item's clustering/commit.
+    """
+    acquire_candidate_cluster_lock(db)
     observation_ids = select(FaceObservation.id).where(
         FaceObservation.item_id == item_id
     )
@@ -318,7 +375,11 @@ def reap_empty_candidate_clusters(db: Session) -> int:
     """Delete candidate clusters that no longer have any observations.
 
     Confirmed and ignored clusters are human decisions and are never reaped.
+    Candidate emptiness is re-checked after acquiring the shared lock and
+    row-locking the empty candidate rows, so a just-populated or concurrently
+    confirmed/ignored cluster is never deleted.
     """
+    acquire_candidate_cluster_lock(db)
     db.flush()
     member_exists = (
         select(FaceClusterMember.cluster_id)
@@ -327,21 +388,40 @@ def reap_empty_candidate_clusters(db: Session) -> int:
     )
     empty = list(
         db.scalars(
-            select(FaceCluster).where(
+            select(FaceCluster)
+            .where(
                 FaceCluster.status == FaceClusterStatus.candidate.value,
                 ~member_exists,
             )
+            .order_by(FaceCluster.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).all()
     )
+    reaped = 0
     for cluster in empty:
+        # Re-check after row lock in case a concurrent human/indexing
+        # transaction changed status or attached a membership.
+        if cluster.status != FaceClusterStatus.candidate.value:
+            continue
+        member_count = db.scalar(
+            select(func.count())
+            .select_from(FaceClusterMember)
+            .where(FaceClusterMember.cluster_id == cluster.id)
+        )
+        if member_count:
+            continue
         db.delete(cluster)
-    if empty:
+        reaped += 1
+    if reaped:
         db.flush()
-    return len(empty)
+    return reaped
 
 
 __all__ = [
+    "CANDIDATE_CLUSTER_LOCK_KEY",
     "CandidateClusterSummary",
+    "acquire_candidate_cluster_lock",
     "assign_candidate_clusters",
     "observation_passes_quality_gate",
     "purge_face_cluster_memberships_for_item",

@@ -50,7 +50,10 @@ from app.models import (
     MediaArtifact,
     utcnow,
 )
-from app.services.face_clustering import assign_candidate_clusters
+from app.services.face_clustering import (
+    acquire_candidate_cluster_lock,
+    assign_candidate_clusters,
+)
 from app.worker.analyzer import validate_embedding
 from app.worker.artifacts import (
     ALLOWED_KINDS,
@@ -1098,6 +1101,9 @@ def complete_job(
                     except OSError:
                         pass
 
+            # Global lock order: generation advisory lock (acquired above) ->
+            # candidate-cluster lock -> DriveItem row lock.
+            acquire_candidate_cluster_lock(db)
             locked_item = db.scalar(
                 select(DriveItem)
                 .where(DriveItem.id == item.id)
@@ -1313,6 +1319,9 @@ def fail_job(
             if current_job.locked_by != worker_id:
                 raise _error(403, "job_not_owned", "Job is not owned by this worker")
 
+            # Global lock order: generation advisory lock (acquired above) ->
+            # candidate-cluster lock -> DriveItem row lock.
+            acquire_candidate_cluster_lock(db)
             locked_item = db.scalar(
                 select(DriveItem)
                 .where(DriveItem.id == item_id)

@@ -41,6 +41,7 @@ from app.services.entity_tags import (
     entity_tags_for_entity,
     merge_and_relabel_entity_tags,
 )
+from app.services.face_clustering import acquire_candidate_cluster_lock
 from app.services.history import record_change
 
 MASTER_MAPPING_SCOPE = ChangeScope.master_mapping.value
@@ -717,6 +718,7 @@ def merge_entities(
     target_id: uuid.UUID | str,
 ) -> EntityMutationResult:
     require_capability("edit_library", actor)
+    acquire_candidate_cluster_lock(db)
     source = _get_entity(db, source_id)
     target = _get_entity(db, target_id)
     if source.id == target.id:
@@ -933,6 +935,7 @@ def confirm_cluster(
     existing_entity_id: uuid.UUID | str | None = None,
 ) -> ClusterMutationResult:
     require_capability("edit_library", actor)
+    acquire_candidate_cluster_lock(db)
     cluster = _get_cluster(db, cluster_id)
     if cluster.status == FaceClusterStatus.confirmed.value:
         raise EntityConflictError(
@@ -1003,6 +1006,7 @@ def assign_cluster(
     existing_entity_id: uuid.UUID | str | None = None,
 ) -> ClusterMutationResult:
     require_capability("edit_library", actor)
+    acquire_candidate_cluster_lock(db)
     cluster = _get_cluster(db, cluster_id)
     if existing_entity_id is None:
         raise EntityValidationError("existing_entity_id is required")
@@ -1037,6 +1041,7 @@ def ignore_cluster(
     db: Session, actor: User, cluster_id: uuid.UUID | str
 ) -> ClusterMutationResult:
     require_capability("edit_library", actor)
+    acquire_candidate_cluster_lock(db)
     cluster = _get_cluster(db, cluster_id)
     if cluster.status == FaceClusterStatus.confirmed.value:
         raise EntityConflictError(
@@ -1068,6 +1073,7 @@ def split_cluster(
     observation_ids: list[uuid.UUID] | list[str],
 ) -> SplitClusterResult:
     require_capability("edit_library", actor)
+    acquire_candidate_cluster_lock(db)
     cluster = _get_cluster(db, cluster_id)
     if not isinstance(observation_ids, (list, tuple)) or not observation_ids:
         raise EntityValidationError("observation_ids must be a non-empty list")

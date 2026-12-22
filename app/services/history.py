@@ -61,6 +61,7 @@ from app.services.entity_tags import (
     entity_tags_for_entity,
     merge_and_relabel_entity_tags,
 )
+from app.services.face_clustering import acquire_candidate_cluster_lock
 
 ALLOWED_CHANGE_SCOPES = frozenset(scope.value for scope in ChangeScope)
 
@@ -1969,6 +1970,7 @@ def undo_change(
     if parsed_id is None:
         raise HistoryValidationError("change_id must be a valid UUID")
 
+    acquire_candidate_cluster_lock(db)
     original = db.scalar(
         select(ChangeEvent)
         .where(ChangeEvent.id == parsed_id)

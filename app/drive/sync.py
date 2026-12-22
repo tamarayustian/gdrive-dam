@@ -43,6 +43,7 @@ from app.drive.base import (
     is_token_expired_error,
 )
 from app.services.face_clustering import (
+    acquire_candidate_cluster_lock,
     purge_face_cluster_memberships_for_item,
     reap_empty_candidate_clusters,
 )
@@ -222,6 +223,9 @@ class SyncService:
         """Delete stale derived rows for an item inside the current transaction."""
         if item.id is None:
             return
+        # Global lock order: candidate-cluster lock before any derived DELETE /
+        # item row autoflush in this transaction.
+        acquire_candidate_cluster_lock(self.db)
         purge_face_cluster_memberships_for_item(self.db, item.id)
         for model in (AutoAnnotation, FaceObservation, MediaArtifact):
             self.db.execute(delete(model).where(model.item_id == item.id))
@@ -238,6 +242,7 @@ class SyncService:
             ctx.deleted_item_ids.add(item.id)
 
     def _mark_deleted(self, ctx: _SyncContext, file_id: str) -> None:
+        acquire_candidate_cluster_lock(self.db)
         item = self._get_item(ctx, file_id)
         if item is not None:
             self._mark_item_deleted(ctx, item)
@@ -350,6 +355,9 @@ class SyncService:
             self._mark_deleted(ctx, file_id)
             return
 
+        # Global lock order: candidate-cluster lock before item writes/flush
+        # so a later purge in this transaction cannot deadlock with workers.
+        acquire_candidate_cluster_lock(self.db)
         revision = _effective_revision(info)
         dedupe_key = f"{INDEX_JOB_TYPE}:{file_id}:{revision}"
         payload = {
@@ -423,6 +431,7 @@ class SyncService:
     def _soft_delete_missing(
         self, ctx: _SyncContext, drive_id: str, seen_file_ids: set[str]
     ) -> None:
+        acquire_candidate_cluster_lock(self.db)
         rows = self.db.scalars(
             select(DriveItem).where(
                 DriveItem.drive_id == drive_id,

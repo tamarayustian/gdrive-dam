@@ -47,6 +47,7 @@ from app.models import (
     utcnow,
 )
 from app.services.face_clustering import (
+    acquire_candidate_cluster_lock,
     assign_candidate_clusters,
     purge_face_cluster_memberships_for_item,
     reap_empty_candidate_clusters,
@@ -875,6 +876,7 @@ def _cleanup_failure(
     except Exception:
         logger.exception("failed to roll back session after processing error")
     try:
+        acquire_candidate_cluster_lock(db)
         item = db.scalar(
             select(DriveItem)
             .where(DriveItem.id == item_id)
@@ -980,6 +982,8 @@ def process_media(
     if initial is None:
         return None
     item_id = initial.id
+    # Global lock order: candidate-cluster lock before DriveItem row locks.
+    acquire_candidate_cluster_lock(db)
     item = db.scalar(
         select(DriveItem)
         .where(DriveItem.id == item_id)
@@ -1063,6 +1067,9 @@ def process_media(
                 except Exception:
                     logger.warning("failed to close Drive stream for %s", file_id)
 
+        # Global lock order: candidate-cluster lock before DriveItem row lock
+        # (generation advisory lock was acquired earlier on a separate conn).
+        acquire_candidate_cluster_lock(db)
         fresh = db.scalar(
             select(DriveItem)
             .where(DriveItem.id == item_id)
