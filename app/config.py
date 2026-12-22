@@ -1,0 +1,76 @@
+"""Application settings loaded from environment / .env."""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration.
+
+    Secrets intentionally default to empty strings and must be supplied through
+    the environment (or an untracked `.env` file) outside local tests.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        protected_namespaces=(),
+    )
+
+    database_url: str = (
+        "postgresql+psycopg://postgres:postgres@localhost:55432/google_drive_dam"
+    )
+    derived_root: Path = Path("derived")
+
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
+    drive_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    google_service_account_file: Path | None = None
+
+    burst_shared_token: str = ""
+    session_secret: str = ""
+
+    # Local-only model configuration/version identifiers.
+    model_embedding_id: str = "local/clip-image-text"
+    model_embedding_version: str = "1"
+    model_caption_id: str = "local/vlm-caption"
+    model_caption_prompt_version: str = "1"
+    model_face_id: str = "local/face-embedding"
+    model_face_version: str = "1"
+    model_device: str = "cpu"
+
+    embedding_dim: int = 512
+    face_embedding_dim: int = 512
+    thumbnail_max_px: int = 480
+    proxy_max_height: int = 720
+
+    @field_validator("drive_ids", mode="before")
+    @classmethod
+    def _parse_drive_ids(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError("drive_ids must be a list or comma-separated string")
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [part.strip() for part in raw.split(",") if part.strip()]
+        return value
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
