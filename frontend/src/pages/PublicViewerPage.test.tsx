@@ -90,12 +90,16 @@ describe("PublicViewerPage", () => {
     await user.selectOptions(screen.getByLabelText("Media type"), "photo");
     await user.click(screen.getByRole("button", { name: "Search gallery" }));
 
-    expect(mocks.api.searchPublicLink).toHaveBeenCalledWith(TOKEN, {
-      q: "baptism",
-      media_type: "photo",
-      page: 1,
-      per_page: 48,
-    });
+    expect(mocks.api.searchPublicLink).toHaveBeenCalledWith(
+      TOKEN,
+      {
+        q: "baptism",
+        media_type: "photo",
+        page: 1,
+        per_page: 48,
+      },
+      expect.anything(),
+    );
     expect(mocks.api.search).not.toHaveBeenCalled();
     expect(mocks.apiFetch).not.toHaveBeenCalled();
     expect(await screen.findByText("Candlelight prayer")).toBeInTheDocument();

@@ -71,6 +71,17 @@ export function formatDateTime(value: string | null | undefined): string {
   });
 }
 
+export function absolutePublicUrl(pathOrUrl: string): string {
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  const origin =
+    typeof window !== "undefined" && window.location.origin
+      ? window.location.origin.replace(/\/+$/, "")
+      : "";
+  if (!origin) return pathOrUrl;
+  const cleanedPath = pathOrUrl.replace(/^\/+/, "");
+  return `${origin}/${cleanedPath}`;
+}
+
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "";
   const total = Math.max(0, Math.round(seconds));

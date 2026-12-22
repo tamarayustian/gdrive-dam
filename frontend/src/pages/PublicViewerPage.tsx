@@ -47,7 +47,9 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
   const [detailError, setDetailError] = useState<string | null>(null);
   const loadSeq = useRef(0);
   const detailSeq = useRef(0);
+  const searchSeq = useRef(0);
   const detailController = useRef<AbortController | null>(null);
+  const searchController = useRef<AbortController | null>(null);
 
   const loadLink = useCallback(
     async (signal?: AbortSignal) => {
@@ -81,6 +83,7 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
     return () => {
       controller.abort();
       detailController.current?.abort();
+      searchController.current?.abort();
     };
   }, [loadLink]);
 
@@ -89,7 +92,11 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
     mediaValue: "" | MediaType,
     markSearched: boolean,
   ) => {
-    if (searching || !pageData) return;
+    if (!pageData) return;
+    searchController.current?.abort();
+    const controller = new AbortController();
+    searchController.current = controller;
+    const seq = ++searchSeq.current;
     setSearching(true);
     setSearchError(null);
     const payload: PublicSearchRequest = { page: 1, per_page: PER_PAGE };
@@ -97,18 +104,21 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
     if (cleaned) payload.q = cleaned;
     if (mediaValue) payload.media_type = mediaValue;
     try {
-      const result = await api.searchPublicLink(token, payload);
+      const result = await api.searchPublicLink(token, payload, controller.signal);
+      if (seq !== searchSeq.current || controller.signal.aborted) return;
       setItems(Array.isArray(result?.items) ? result.items : []);
       setTotal(Number.isFinite(result?.total) ? result.total : 0);
       setSearched(markSearched);
     } catch (caught) {
+      if (seq !== searchSeq.current || controller.signal.aborted) return;
+      if (isAbortError(caught)) return;
       if (isUnavailableError(caught)) {
         setStatus("unavailable");
         return;
       }
       setSearchError(errorMessage(caught));
     } finally {
-      setSearching(false);
+      if (seq === searchSeq.current && !controller.signal.aborted) setSearching(false);
     }
   };
 

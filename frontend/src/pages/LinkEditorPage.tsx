@@ -8,7 +8,7 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import { AppHeader } from "../components/AppHeader";
 import { api, isAbortError } from "../lib/api";
-import { errorMessage, formatDate, formatDateTime } from "../lib/format";
+import { absolutePublicUrl, errorMessage, formatDate, formatDateTime } from "../lib/format";
 import { Link, navigate } from "../lib/router";
 import type {
   LinkDetail,
@@ -37,10 +37,12 @@ function snapshotFromHit(item: SearchHit): LinkSnapshotItem {
 export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
   const { capabilities } = useAuth();
   const canManageLinks = capabilities?.manage_links === true;
-  const isNew = !linkId;
+  const [createdLink, setCreatedLink] = useState<LinkDetail | null>(null);
+  const isNew = !linkId && !createdLink;
+  const effectiveLinkId = linkId ?? createdLink?.id ?? null;
 
   const [link, setLink] = useState<LinkDetail | null>(null);
-  const [loading, setLoading] = useState(!isNew);
+  const [loading, setLoading] = useState(Boolean(linkId));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [downloadEnabled, setDownloadEnabled] = useState(true);
@@ -49,6 +51,7 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
   const [baselineIds, setBaselineIds] = useState<string[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [needsDownloadRetry, setNeedsDownloadRetry] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const [queryText, setQueryText] = useState("");
@@ -86,11 +89,23 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
   );
 
   useEffect(() => {
-    if (!canManageLinks || isNew) return;
+    if (!canManageLinks || !linkId) return;
+    setCreatedLink(null);
+    setLink(null);
+    setLoading(true);
+    setLoadError(null);
+    setActionError(null);
+    setNotice(null);
+    setNeedsDownloadRetry(false);
+    setTitle("");
+    setDownloadEnabled(true);
+    setNote("");
+    setSelected([]);
+    setBaselineIds([]);
     const controller = new AbortController();
     void loadLink(controller.signal);
     return () => controller.abort();
-  }, [canManageLinks, isNew, loadLink]);
+  }, [canManageLinks, linkId, loadLink]);
 
   const runLibrarySearch = useCallback(async (query: string) => {
     const seq = ++searchSeq.current;
@@ -187,8 +202,27 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
           item_ids: selectedIds,
           ...(cleanedNote ? { note: cleanedNote } : {}),
         });
+        // Persist the created link immediately so a failed follow-up PATCH can
+        // never trigger a duplicate POST on retry.
+        setCreatedLink(created);
+        setLink(created);
+        setTitle(created.title ?? cleanedTitle);
+        setDownloadEnabled(created.download_enabled !== false);
+        setNote(created.last_change_note ?? cleanedNote);
+        const createdItems = Array.isArray(created.items) ? created.items : selected;
+        setSelected(createdItems);
+        setBaselineIds(createdItems.map((item) => item.id));
         if (!downloadEnabled) {
-          await api.updateLink(created.id, { download_enabled: false });
+          try {
+            await api.updateLink(created.id, { download_enabled: false });
+            setNeedsDownloadRetry(false);
+          } catch (caught) {
+            setNeedsDownloadRetry(true);
+            setActionError(
+              `The link was created, but downloads could not be turned off (${errorMessage(caught)}). The link is active with downloads still enabled — retry the existing link below; it will not be created again.`,
+            );
+            return;
+          }
         }
         navigate(`/links/${encodeURIComponent(created.id)}`);
       } catch (caught) {
@@ -199,10 +233,10 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
       return;
     }
 
-    if (!linkId) return;
+    if (!effectiveLinkId) return;
     setBusy("details");
     try {
-      const updated = await api.updateLink(linkId, {
+      const updated = await api.updateLink(effectiveLinkId, {
         title: cleanedTitle,
         download_enabled: downloadEnabled,
         note: cleanedNote,
@@ -211,6 +245,7 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
       setTitle(updated.title ?? cleanedTitle);
       setDownloadEnabled(updated.download_enabled !== false);
       setNote(updated.last_change_note ?? cleanedNote);
+      if (createdLink && !updated.download_enabled) setNeedsDownloadRetry(false);
       setNotice("Details saved.");
     } catch (caught) {
       setActionError(errorMessage(caught));
@@ -219,8 +254,27 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
     }
   };
 
+  const handleRetryDisableDownloads = async () => {
+    if (!createdLink || busy) return;
+    setBusy("retry-downloads");
+    setActionError(null);
+    setNotice(null);
+    try {
+      await api.updateLink(createdLink.id, { download_enabled: false });
+      setNeedsDownloadRetry(false);
+      navigate(`/links/${encodeURIComponent(createdLink.id)}`);
+    } catch (caught) {
+      setNeedsDownloadRetry(true);
+      setActionError(
+        `The link was created, but downloads are still enabled (${errorMessage(caught)}). Retry the existing link — it will not be created again.`,
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSaveSnapshot = async () => {
-    if (!linkId || busy) return;
+    if (!effectiveLinkId || busy) return;
     setActionError(null);
     setNotice(null);
     if (selected.length === 0) {
@@ -229,7 +283,7 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
     }
     setBusy("snapshot");
     try {
-      const updated = await api.replaceLinkSelection(linkId, {
+      const updated = await api.replaceLinkSelection(effectiveLinkId, {
         item_ids: selectedIds,
       });
       setLink(updated);
@@ -245,15 +299,15 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
   };
 
   const handleToggleStatus = async () => {
-    if (!link || !linkId || busy) return;
+    if (!link || !effectiveLinkId || busy) return;
     setActionError(null);
     setNotice(null);
     const disabling = link.status === "active";
     setBusy("status");
     try {
       const updated = disabling
-        ? await api.disableLink(linkId)
-        : await api.enableLink(linkId);
+        ? await api.disableLink(effectiveLinkId)
+        : await api.enableLink(effectiveLinkId);
       setLink(updated);
       setNotice(
         disabling
@@ -275,8 +329,9 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
       if (!navigator.clipboard?.writeText) {
         throw new Error("Copying is not available in this browser. Copy the link manually.");
       }
-      await navigator.clipboard.writeText(link.public_url);
-      setNotice("Public link copied.");
+      const absoluteUrl = absolutePublicUrl(link.public_url);
+      await navigator.clipboard.writeText(absoluteUrl);
+      setNotice(`Public link copied: ${absoluteUrl}`);
     } catch (caught) {
       setActionError(errorMessage(caught));
     }
@@ -317,6 +372,16 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
               <p className="error-title">The link change could not be saved</p>
               <p className="error-copy">{actionError}</p>
             </div>
+            {needsDownloadRetry && createdLink ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void handleRetryDisableDownloads()}
+                disabled={busy !== null}
+              >
+                {busy === "retry-downloads" ? "Retrying…" : "Retry disabling downloads"}
+              </button>
+            ) : null}
           </div>
         ) : null}
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { AppHeader } from "../components/AppHeader";
 import { api, isAbortError } from "../lib/api";
-import { errorMessage, formatDateTime } from "../lib/format";
+import { absolutePublicUrl, errorMessage, formatDateTime } from "../lib/format";
 import { Link } from "../lib/router";
 import type { LinkSummary } from "../lib/types";
 
@@ -72,8 +72,8 @@ export function LinksPage() {
       if (!navigator.clipboard?.writeText) {
         throw new Error("Copying is not available in this browser. Copy the link manually.");
       }
-      await navigator.clipboard.writeText(link.public_url);
-      setNotice(`Link copied: ${link.public_url}`);
+      await navigator.clipboard.writeText(absolutePublicUrl(link.public_url));
+      setNotice(`Link copied: ${absolutePublicUrl(link.public_url)}`);
     } catch (caught) {
       setActionError(errorMessage(caught));
     }

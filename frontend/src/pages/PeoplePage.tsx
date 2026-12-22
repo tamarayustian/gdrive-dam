@@ -341,7 +341,7 @@ export function PeoplePage() {
                             <img
                               className="observation-thumb"
                               src={`/api/items/${encodeURIComponent(observation.item_id)}/thumbnail`}
-                              alt={`Face evidence from item ${observation.item_id}`}
+                              alt={`Item poster with face evidence from item ${observation.item_id}`}
                               loading="lazy"
                             />
                             <div className="observation-meta">

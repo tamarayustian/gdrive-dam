@@ -78,8 +78,8 @@ describe("PeoplePage", () => {
 
     expect(await screen.findByText("Unnamed face cluster 1")).toBeInTheDocument();
     expect(screen.queryByText(/candidate name/i)).toBeNull();
-    const image = screen.getByRole("img", { name: /Face evidence from item item-a/i });
-    expect(image).toHaveAttribute("src", "/api/items/item-a/thumbnail");
+    const img = screen.getByRole("img", { name: /Item poster with face evidence from item item-a/i });
+    expect(img).toHaveAttribute("src", "/api/items/item-a/thumbnail");
     expect(screen.getByText(/Frame at 0:04/i)).toBeInTheDocument();
     expect(screen.getByText(/Detection 0.95/i)).toBeInTheDocument();
     expect(screen.getByText(/Bounding box/i)).toBeInTheDocument();
@@ -167,9 +167,9 @@ describe("PeoplePage", () => {
   it("renames and merges confirmed people with UTF-8 names and refresh", async () => {
     const user = userEvent.setup();
     await renderPeople();
-    await screen.findByRole("heading", { name: "Confirmed people" });
+    const renameButton = await screen.findByRole("button", { name: "Rename Alice Tan" });
 
-    await user.click(screen.getByRole("button", { name: "Rename Alice Tan" }));
+    await user.click(renameButton);
     const renameDialog = await screen.findByRole("dialog", { name: /Rename person/i });
     const nameInput = within(renameDialog).getByLabelText("New name");
     expect(nameInput).toHaveFocus();

@@ -105,8 +105,10 @@ describe("LinksPage", () => {
     const activeCard = screen.getByRole("article", { name: /Winter Retreat/i });
 
     await user.click(within(activeCard).getByRole("button", { name: /Copy link for Winter Retreat/i }));
-    expect(writeText).toHaveBeenCalledWith("/s/token-active");
-    expect(await screen.findByText(/Link copied/i)).toBeInTheDocument();
+    const absoluteShareUrl = `${window.location.origin}/s/token-active`;
+    expect(writeText).toHaveBeenCalledWith(absoluteShareUrl);
+    const copyNotice = await screen.findByText(/Link copied/i);
+    expect(copyNotice).toHaveTextContent(absoluteShareUrl);
 
     mocks.api.listLinks.mockResolvedValueOnce({
       links: [{ ...activeLink, status: "disabled", download_enabled: false }, disabledLink],

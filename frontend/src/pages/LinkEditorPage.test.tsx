@@ -91,6 +91,67 @@ describe("LinkEditorPage", () => {
     expect(window.location.pathname).toBe("/links/link-new");
   });
 
+  it("persists the created link id and retries download toggle without duplicating the link", async () => {
+    const created = makeLinkDetail("link-retry", {
+      title: "Retry link",
+      public_url: "/s/token-retry",
+      item_count: 1,
+      download_enabled: true,
+    });
+    mocks.api.createLink.mockResolvedValue(created);
+    mocks.api.updateLink.mockRejectedValueOnce(
+      new ApiError("Temporary service failure", 503, "http_503"),
+    );
+    const user = userEvent.setup();
+    await renderEditor();
+    await screen.findByRole("heading", { name: "Create audience link" });
+
+    await user.type(screen.getByLabelText("Title"), "Retry link");
+    await user.click(await screen.findByLabelText("Select Item A"));
+    await user.click(screen.getByLabelText("Allow downloads"));
+    await user.click(screen.getByRole("button", { name: "Create link" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/The link was created/i);
+    expect(alert).toHaveTextContent(/Temporary service failure/i);
+    expect(mocks.api.createLink).toHaveBeenCalledTimes(1);
+    expect(mocks.api.updateLink).toHaveBeenCalledWith("link-retry", { download_enabled: false });
+    expect(window.location.pathname).not.toBe("/links/link-retry");
+    expect(await screen.findByRole("heading", { name: "Edit audience link" })).toBeInTheDocument();
+    expect(await screen.findByText("/s/token-retry")).toBeInTheDocument();
+    expect(screen.getByText("Active — visitors can open this public gallery.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Allow downloads")).toBeChecked();
+    expect(screen.queryByRole("button", { name: "Create link" })).toBeNull();
+
+    mocks.api.updateLink.mockResolvedValueOnce({ ...created, download_enabled: false });
+    await user.click(screen.getByRole("button", { name: "Retry disabling downloads" }));
+
+    await waitFor(() =>
+      expect(mocks.api.updateLink).toHaveBeenLastCalledWith("link-retry", {
+        download_enabled: false,
+      }),
+    );
+    await waitFor(() => expect(window.location.pathname).toBe("/links/link-retry"));
+    expect(mocks.api.createLink).toHaveBeenCalledTimes(1);
+    expect(mocks.api.updateLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("copies the absolute public URL built from the current origin", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    await renderEditor("link-1");
+    await screen.findByLabelText("Title");
+
+    await user.click(screen.getByRole("button", { name: "Copy public link" }));
+    const absoluteShareUrl = `${window.location.origin}/s/token-keep`;
+    expect(writeText).toHaveBeenCalledWith(absoluteShareUrl);
+    expect(await screen.findByText(/Public link copied/i)).toHaveTextContent(absoluteShareUrl);
+  });
+
   it("loads an existing snapshot, searches library items and replaces selection deliberately", async () => {
     mocks.api.replaceLinkSelection.mockResolvedValue({
       ...detail,
