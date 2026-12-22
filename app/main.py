@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint (Task 1: health check only)."""
+"""FastAPI application entrypoint."""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.admin import router as admin_router
+from app.api.auth import router as auth_router
 from app.config import get_settings
 from app.db import get_session
 
 app = FastAPI(title="Google Drive DAM")
+app.include_router(auth_router)
+app.include_router(admin_router)
 
 
 @app.get("/healthz")
