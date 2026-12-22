@@ -535,15 +535,25 @@ class BurstWorker:
                 None,
             )
         created_root: Path | None = None
-        if not self.scratch_root.exists():
-            self.scratch_root.mkdir(parents=True, mode=0o700)
-            created_root = self.scratch_root
-        elif not self.scratch_root.is_dir():
-            raise ValueError(f"scratch_root is not a directory: {self.scratch_root}")
-        return (
-            self.scratch_root / f"job-{uuid.uuid4().hex}",
-            created_root,
-        )
+        try:
+            if not self.scratch_root.exists():
+                self.scratch_root.mkdir(parents=True, mode=0o700)
+                created_root = self.scratch_root
+            elif not self.scratch_root.is_dir():
+                raise ValueError(
+                    f"scratch_root is not a directory: {self.scratch_root}"
+                )
+            return (
+                self.scratch_root / f"job-{uuid.uuid4().hex}",
+                created_root,
+            )
+        except BaseException:
+            if created_root is not None:
+                try:
+                    created_root.rmdir()
+                except OSError:
+                    pass
+            raise
 
     @staticmethod
     def _cleanup_temp(temp_path: Path, created_root: Path | None) -> None:
@@ -570,14 +580,21 @@ class BurstWorker:
             return None
         job = lease.get("job")
         item_raw = lease.get("item")
-        if not isinstance(job, dict) or not isinstance(item_raw, dict):
-            raise ValueError("invalid burst lease response")
-        job_id = job.get("id")
-        if not isinstance(job_id, str) or not job_id:
-            raise ValueError("invalid burst lease job id")
-        if job.get("type") != "index_media":
-            raise ValueError("burst lease returned a non-index_media job")
-        item_info = _item_info_from_lease(item_raw)
+        job_id = job.get("id") if isinstance(job, dict) else None
+        try:
+            if not isinstance(job, dict) or not isinstance(item_raw, dict):
+                raise ValueError("invalid burst lease response")
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("invalid burst lease job id")
+            if job.get("type") != "index_media":
+                raise ValueError("burst lease returned a non-index_media job")
+            item_info = _item_info_from_lease(item_raw)
+        except Exception as exc:
+            if isinstance(job_id, str) and job_id:
+                self._fail_job(
+                    job_id, self._sanitize_error(exc), permanent=True
+                )
+            raise
         if item_info.trashed:
             self._fail_job(
                 job_id,

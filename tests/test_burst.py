@@ -11,9 +11,11 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, BinaryIO
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import func, select
@@ -812,6 +814,7 @@ def test_burst_complete_validation_rejects_bad_payloads_and_cleans_partial_files
         _complete_payload(item.drive_file_id, "x", media_type="audio"),
         _complete_payload(item.drive_file_id, "x", visual_embedding=[1.0, 0.0]),
         _complete_payload(item.drive_file_id, "x", duration_s=float("nan")),
+        _complete_payload(item.drive_file_id, "x", duration_s=10**400),
         _complete_payload(item.drive_file_id, "x", width=True),
         _complete_payload(item.drive_file_id, "x", width=-5),
         _complete_payload(item.drive_file_id, "x", model_versions={"bad": 1}),
@@ -1647,6 +1650,23 @@ def test_http_burst_transport_headers_streaming_and_errors() -> None:
     assert "super-secret-token" not in str(excinfo.value)
 
 
+def test_burst_complete_body_and_face_caps_are_bounded() -> None:
+    import app.api.burst as burst_module
+
+    with pytest.raises(HTTPException) as cap_exc:
+        burst_module._limit_complete_body(
+            SimpleNamespace(
+                headers={
+                    "content-length": str(
+                        burst_module.MAX_COMPLETE_BODY_BYTES + 1
+                    )
+                }
+            )
+        )
+    assert cap_exc.value.status_code == 413
+    assert burst_module.MAX_FACES <= 10000
+
+
 def test_burst_complete_rejects_non_burst_job(client, db_session, settings) -> None:
     queue = JobQueue(db_session, settings=settings)
     job = queue.enqueue("other_type", {"x": 1}, dedupe_key="other-complete:1")
@@ -1657,3 +1677,458 @@ def test_burst_complete_rejects_non_burst_job(client, db_session, settings) -> N
         json={},
     )
     assert response.status_code in {400, 404, 409}
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: committed generation preservation / concurrency
+# ---------------------------------------------------------------------------
+
+
+def _route_request(headers: dict[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(headers=headers, app=app)
+
+
+def _assert_committed_generation_preserved(
+    db_session: Session,
+    artifact_store: ArtifactStore,
+    item_id: uuid.UUID,
+    committed_path: str,
+    committed_bytes: bytes,
+) -> None:
+    assert artifact_store.exists(committed_path)
+    assert artifact_store.open(committed_path).read() == committed_bytes
+    _refresh(db_session)
+    item_row = db_session.scalar(
+        select(DriveItem)
+        .where(DriveItem.id == item_id)
+        .execution_options(populate_existing=True)
+    )
+    assert item_row is not None
+    assert item_row.status == "ready"
+    assert item_row.indexed_at is not None
+    assert item_row.visual_embedding is not None
+    media_rows = db_session.scalars(
+        select(MediaArtifact).where(MediaArtifact.item_id == item_id)
+    ).all()
+    assert [row.path for row in media_rows] == [committed_path]
+    annotations = db_session.scalars(
+        select(AutoAnnotation).where(AutoAnnotation.item_id == item_id)
+    ).all()
+    assert len(annotations) == 1
+    faces = db_session.scalars(
+        select(FaceObservation).where(FaceObservation.item_id == item_id)
+    ).all()
+    assert len(faces) == 1
+
+
+def test_burst_fail_revision_superseded_preserves_newer_committed_generation(
+    client: TestClient, db_session: Session, settings: Settings
+) -> None:
+    item, job_a = _seed_item_and_job(
+        db_session, settings, file_id="drive-multigen-rev", revision="rev-1"
+    )
+    lease_a = _lease(client, settings.burst_shared_token).json()
+    worker_a = lease_a["worker_id"]
+    headers_a = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: worker_a,
+    }
+    own_upload = client.put(
+        f"/internal/burst/jobs/{job_a.id}/artifacts/thumbnail/partial-a.jpg",
+        headers=headers_a,
+        content=b"partial-a",
+    )
+    assert own_upload.status_code == 200
+    own_path = own_upload.json()["path"]
+
+    # Revision 2 arrives and another job B commits its generation.
+    item.revision = "rev-2"
+    db_session.commit()
+    queue = JobQueue(db_session, settings=settings)
+    job_b = queue.enqueue(
+        "index_media",
+        {
+            "drive_file_id": item.drive_file_id,
+            "drive_id": "drive-main",
+            "revision": "rev-2",
+        },
+        dedupe_key=f"index_media:{item.drive_file_id}:rev-2",
+        priority=60,
+    )
+    db_session.commit()
+    lease_b = _lease(client, settings.burst_shared_token).json()
+    assert lease_b["job"]["id"] == str(job_b.id)
+    worker_b = lease_b["worker_id"]
+    headers_b = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: worker_b,
+    }
+    uploaded_b = client.put(
+        f"/internal/burst/jobs/{job_b.id}/artifacts/thumbnail/committed-b.jpg",
+        headers=headers_b,
+        content=b"committed-b",
+    )
+    assert uploaded_b.status_code == 200
+    path_b = uploaded_b.json()["path"]
+    complete_b = client.post(
+        f"/internal/burst/jobs/{job_b.id}/complete",
+        headers=headers_b,
+        json=_complete_payload(
+            item.drive_file_id, path_b, revision="rev-2"
+        ),
+    )
+    assert complete_b.status_code == 200
+    assert complete_b.json()["job"]["status"] == "succeeded"
+
+    # Old revision-1 attempt A fails; it must only remove its own generation
+    # and preserve B's committed rows/files.
+    failed_a = client.post(
+        f"/internal/burst/jobs/{job_a.id}/fail",
+        headers=headers_a,
+        json={"error": "stale revision failed after newer import"},
+    )
+    assert failed_a.status_code == 200
+    assert failed_a.json()["job"]["status"] == "queued"
+
+    store = ArtifactStore(settings.derived_root)
+    assert own_path != path_b
+    assert not store.exists(own_path)
+    _assert_committed_generation_preserved(
+        db_session, store, item.id, path_b, b"committed-b"
+    )
+    _refresh(db_session)
+    job_a_row = db_session.scalar(
+        select(Job).where(Job.id == job_a.id).execution_options(populate_existing=True)
+    )
+    job_b_row = db_session.scalar(
+        select(Job).where(Job.id == job_b.id).execution_options(populate_existing=True)
+    )
+    assert job_a_row.status == "queued"
+    assert job_b_row.status == "succeeded"
+
+
+def test_burst_fail_same_revision_other_committed_generation_preserved(
+    client: TestClient, db_session: Session, settings: Settings
+) -> None:
+    item, job_a = _seed_item_and_job(
+        db_session, settings, file_id="drive-multigen-same", revision="rev-1"
+    )
+    queue = JobQueue(db_session, settings=settings)
+    job_b = queue.enqueue(
+        "index_media",
+        {
+            "drive_file_id": item.drive_file_id,
+            "drive_id": "drive-main",
+            "revision": "rev-1",
+        },
+        dedupe_key=f"index_media:{item.drive_file_id}:rev-1:concurrent",
+        priority=60,
+    )
+    db_session.commit()
+
+    lease_a = _lease(client, settings.burst_shared_token).json()
+    assert lease_a["job"]["id"] == str(job_a.id)
+    headers_a = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: lease_a["worker_id"],
+    }
+    own_upload = client.put(
+        f"/internal/burst/jobs/{job_a.id}/artifacts/thumbnail/partial-a.jpg",
+        headers=headers_a,
+        content=b"partial-a",
+    )
+    assert own_upload.status_code == 200
+    own_path = own_upload.json()["path"]
+
+    lease_b = _lease(client, settings.burst_shared_token).json()
+    assert lease_b["job"]["id"] == str(job_b.id)
+    headers_b = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: lease_b["worker_id"],
+    }
+    uploaded_b = client.put(
+        f"/internal/burst/jobs/{job_b.id}/artifacts/thumbnail/committed-b.jpg",
+        headers=headers_b,
+        content=b"committed-b-same-rev",
+    )
+    assert uploaded_b.status_code == 200
+    path_b = uploaded_b.json()["path"]
+    complete_b = client.post(
+        f"/internal/burst/jobs/{job_b.id}/complete",
+        headers=headers_b,
+        json=_complete_payload(item.drive_file_id, path_b, revision="rev-1"),
+    )
+    assert complete_b.status_code == 200
+
+    # A fails with the same item revision; B's committed generation must be
+    # preserved because media_artifacts has other-generation rows.
+    failed_a = client.post(
+        f"/internal/burst/jobs/{job_a.id}/fail",
+        headers=headers_a,
+        json={"error": "same revision attempt lost race"},
+    )
+    assert failed_a.status_code == 200
+
+    store = ArtifactStore(settings.derived_root)
+    assert not store.exists(own_path)
+    _assert_committed_generation_preserved(
+        db_session, store, item.id, path_b, b"committed-b-same-rev"
+    )
+
+
+def test_burst_concurrent_fail_does_not_delete_committed_generation(
+    engine,
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    item, job = _seed_item_and_job(
+        db_session, settings, file_id="drive-concurrent-fail"
+    )
+    lease = _lease(client, settings.burst_shared_token).json()
+    worker_id = lease["worker_id"]
+    headers = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: worker_id,
+    }
+    committed_bytes = b"committed-concurrent-bytes"
+    upload = client.put(
+        f"/internal/burst/jobs/{job.id}/artifacts/thumbnail/thumb.jpg",
+        headers=headers,
+        content=committed_bytes,
+    )
+    assert upload.status_code == 200
+    path = upload.json()["path"]
+    payload = _complete_payload(item.drive_file_id, path)
+
+    import app.api.burst as burst_module
+    from app.api.burst import BurstFailRequest
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_purge = burst_module._purge_derived_rows
+
+    def slow_purge(db: Session, item_id: uuid.UUID) -> None:
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("timed out waiting to release complete")
+        original_purge(db, item_id)
+
+    monkeypatch.setattr(burst_module, "_purge_derived_rows", slow_purge)
+    fail_waiting = threading.Event()
+    original_acquire = burst_module._acquire_generation_lock
+
+    def tracking_acquire(db: Session, key: int):
+        if threading.current_thread().name == "fail-thread":
+            fail_waiting.set()
+        return original_acquire(db, key)
+
+    monkeypatch.setattr(burst_module, "_acquire_generation_lock", tracking_acquire)
+    results: dict[str, Any] = {}
+
+    def run_complete() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            results["complete"] = burst_module.complete_job(
+                str(job.id),
+                request=_route_request({BURST_WORKER_HEADER: worker_id}),
+                payload=payload,
+                settings=settings,
+                _body_limit=None,
+                db=session,
+            )
+        except Exception as exc:  # pragma: no cover - asserted below
+            results["complete_error"] = exc
+        finally:
+            session.close()
+
+    def run_fail() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            results["fail"] = burst_module.fail_job(
+                str(job.id),
+                request=_route_request({BURST_WORKER_HEADER: worker_id}),
+                payload=BurstFailRequest(error="timed out complete"),
+                settings=settings,
+                db=session,
+            )
+        except Exception as exc:
+            results["fail_exc"] = exc
+        finally:
+            session.close()
+
+    complete_thread = threading.Thread(target=run_complete, name="complete-thread")
+    complete_thread.start()
+    assert entered.wait(10)
+    fail_thread = threading.Thread(target=run_fail, name="fail-thread")
+    fail_thread.start()
+    assert fail_waiting.wait(10)
+    release.set()
+    complete_thread.join(10)
+    fail_thread.join(10)
+    assert not complete_thread.is_alive()
+    assert not fail_thread.is_alive()
+
+    assert "complete_error" not in results
+    assert results["complete"]["job"]["status"] == "succeeded"
+    fail_exc = results.get("fail_exc")
+    assert isinstance(fail_exc, HTTPException)
+    assert fail_exc.status_code == 409
+
+    store = ArtifactStore(settings.derived_root)
+    _assert_committed_generation_preserved(
+        db_session, store, item.id, path, committed_bytes
+    )
+    _refresh(db_session)
+    job_row = db_session.scalar(
+        select(Job).where(Job.id == job.id).execution_options(populate_existing=True)
+    )
+    assert job_row.status == "succeeded"
+
+
+def test_burst_concurrent_invalid_complete_does_not_delete_committed_generation(
+    engine,
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    item, job = _seed_item_and_job(
+        db_session, settings, file_id="drive-concurrent-invalid"
+    )
+    lease = _lease(client, settings.burst_shared_token).json()
+    worker_id = lease["worker_id"]
+    headers = {
+        BURST_TOKEN_HEADER: settings.burst_shared_token,
+        BURST_WORKER_HEADER: worker_id,
+    }
+    committed_bytes = b"committed-before-invalid-request"
+    upload = client.put(
+        f"/internal/burst/jobs/{job.id}/artifacts/thumbnail/thumb.jpg",
+        headers=headers,
+        content=committed_bytes,
+    )
+    assert upload.status_code == 200
+    path = upload.json()["path"]
+    valid_payload = _complete_payload(item.drive_file_id, path)
+    invalid_payload = dict(valid_payload)
+    invalid_payload["file_id"] = "wrong-file-id"
+
+    import app.api.burst as burst_module
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_purge = burst_module._purge_derived_rows
+
+    def slow_purge(db: Session, item_id: uuid.UUID) -> None:
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("timed out waiting to release complete")
+        original_purge(db, item_id)
+
+    monkeypatch.setattr(burst_module, "_purge_derived_rows", slow_purge)
+    invalid_waiting = threading.Event()
+    original_acquire = burst_module._acquire_generation_lock
+
+    def tracking_acquire(db: Session, key: int):
+        if threading.current_thread().name == "invalid-thread":
+            invalid_waiting.set()
+        return original_acquire(db, key)
+
+    monkeypatch.setattr(burst_module, "_acquire_generation_lock", tracking_acquire)
+    results: dict[str, Any] = {}
+
+    def run_valid_complete() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            results["valid"] = burst_module.complete_job(
+                str(job.id),
+                request=_route_request({BURST_WORKER_HEADER: worker_id}),
+                payload=valid_payload,
+                settings=settings,
+                _body_limit=None,
+                db=session,
+            )
+        except Exception as exc:  # pragma: no cover - asserted below
+            results["valid_error"] = exc
+        finally:
+            session.close()
+
+    def run_invalid_complete() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            results["invalid"] = burst_module.complete_job(
+                str(job.id),
+                request=_route_request({BURST_WORKER_HEADER: worker_id}),
+                payload=invalid_payload,
+                settings=settings,
+                _body_limit=None,
+                db=session,
+            )
+        except Exception as exc:
+            results["invalid_exc"] = exc
+        finally:
+            session.close()
+
+    valid_thread = threading.Thread(target=run_valid_complete, name="valid-thread")
+    valid_thread.start()
+    assert entered.wait(10)
+    invalid_thread = threading.Thread(
+        target=run_invalid_complete, name="invalid-thread"
+    )
+    invalid_thread.start()
+    assert invalid_waiting.wait(10)
+    release.set()
+    valid_thread.join(10)
+    invalid_thread.join(10)
+    assert not valid_thread.is_alive()
+    assert not invalid_thread.is_alive()
+
+    assert "valid_error" not in results
+    assert results["valid"]["job"]["status"] == "succeeded"
+    invalid_exc = results.get("invalid_exc")
+    assert isinstance(invalid_exc, HTTPException)
+    assert invalid_exc.status_code == 409
+
+    store = ArtifactStore(settings.derived_root)
+    _assert_committed_generation_preserved(
+        db_session, store, item.id, path, committed_bytes
+    )
+
+
+def test_burst_worker_malformed_lease_fails_job_and_cleans_scratch(
+    client: TestClient, db_session: Session, settings: Settings, tmp_path: Path
+) -> None:
+    item, job = _seed_item_and_job(
+        db_session, settings, file_id="drive-malformed-lease"
+    )
+    transport = TestClientBurstTransport(client, settings.burst_shared_token)
+    original_lease = transport.lease
+
+    def malformed_lease() -> dict[str, Any]:
+        data = original_lease()
+        return {"job": data["job"], "item": None, "worker_id": data["worker_id"]}
+
+    transport.lease = malformed_lease  # type: ignore[method-assign]
+    scratch = tmp_path / "scratch"
+    worker = BurstWorker(
+        "http://burst.internal",
+        settings.burst_shared_token,
+        FakeDriveSource({item.drive_file_id: make_jpeg()}),
+        FakeAnalyzer(),
+        transport=transport,
+        settings=settings,
+        scratch_root=scratch,
+    )
+    with pytest.raises(ValueError):
+        worker.run_once()
+    assert len(transport.fail_calls) == 1
+    assert transport.fail_calls[0][2] is True
+    _refresh(db_session)
+    job_row = db_session.scalar(
+        select(Job).where(Job.id == job.id).execution_options(populate_existing=True)
+    )
+    assert job_row.status == "failed"
+    assert job_row.attempts == 1
+    assert not scratch.exists() or not any(scratch.rglob("*"))

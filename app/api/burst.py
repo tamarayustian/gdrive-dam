@@ -29,8 +29,9 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import (
     BURST_TOKEN_HEADER,
@@ -61,8 +62,10 @@ from app.worker.pipeline import (
     _acquire_generation_lock,
     _advisory_key,
     _clear_derived_item,
+    _path_generation,
     _purge_derived_rows,
     _release_advisory_conn,
+    _try_generation_lock,
 )
 from app.worker.queue import (
     InvalidJobStateError,
@@ -78,7 +81,8 @@ BURST_GENERATION_PREFIX = "burst-"
 MAX_ERROR_LENGTH = 2000
 MAX_ARTIFACTS = 1000
 MAX_ANNOTATIONS = 10000
-MAX_FACES = 100000
+MAX_FACES = 10000
+MAX_COMPLETE_BODY_BYTES = 32 * 1024 * 1024
 MAX_TEXT_LENGTH = 10000
 MAX_MODEL_LENGTH = 160
 MAX_PROMPT_LENGTH = 64
@@ -236,15 +240,67 @@ def _revision_matches_job(job: Job, item: DriveItem) -> bool:
     return item.revision is not None and str(item.revision) == str(job_revision)
 
 
-def _delete_generation(
-    artifacts: ArtifactStore, item_id: uuid.UUID | None, generation: str
-) -> None:
+def _referenced_generations(
+    db: Session, item_id: uuid.UUID
+) -> tuple[set[str], bool]:
+    generations: set[str] = set()
+    legacy = False
+    paths = db.scalars(
+        select(MediaArtifact.path).where(MediaArtifact.item_id == item_id)
+    ).all()
+    for path in paths:
+        generation = _path_generation(path, item_id)
+        if generation is None:
+            legacy = True
+        else:
+            generations.add(generation)
+    return generations, legacy
+
+
+def _delete_own_generation(
+    db: Session,
+    artifacts: ArtifactStore,
+    item_id: uuid.UUID | None,
+    generation: str,
+    *,
+    job_id: uuid.UUID | None = None,
+) -> bool:
+    """Delete only an unreferenced attempt generation.
+
+    Never deletes files when the job already succeeded or any committed
+    ``media_artifacts`` row references this generation (e.g. a concurrent
+    complete committed the same attempt, or a newer job owns the item).
+    """
     if item_id is None:
-        return
+        return False
+    try:
+        if job_id is not None:
+            status = db.scalar(select(Job.status).where(Job.id == job_id))
+            if status == JobStatus.succeeded.value:
+                return False
+        referenced, _ = _referenced_generations(db, item_id)
+        if generation in referenced:
+            return False
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            "skipping burst artifact cleanup because reference check failed for %s",
+            item_id,
+        )
+        return False
     try:
         artifacts.delete_item(item_id, generation=generation)
-    except Exception:  # pragma: no cover - defensive cleanup
-        pass
+        return True
+    except Exception:
+        logger.warning(
+            "failed to delete burst artifact generation %s for %s",
+            generation,
+            item_id,
+        )
+        return False
 
 
 def _has_other_running_job(db: Session, file_id: str, exclude_job_id: uuid.UUID) -> bool:
@@ -270,16 +326,37 @@ def _cleanup_old_generations(
     exclude_job_id: uuid.UUID,
     keep_generation: str | None,
 ) -> None:
+    """Delete unreferenced, unlocked generations only.
+
+    Mirrors pipeline cleanup with per-generation advisory locks plus explicit
+    ``media_artifacts`` reference checks so committed derived files can never
+    be removed by a stale/failed attempt.
+    """
     try:
         if _has_other_running_job(db, file_id, exclude_job_id):
             return
+        referenced, legacy_referenced = _referenced_generations(db, item_id)
         for generation in artifacts.list_generations(item_id):
             if keep_generation is not None and generation == keep_generation:
                 continue
-            artifacts.delete_item(item_id, generation=generation)
-        artifacts.delete_legacy(item_id)
-    except Exception:  # pragma: no cover - cleanup is best effort
-        pass
+            if generation in referenced:
+                continue
+            key = _advisory_key("artifact-generation", item_id, generation)
+            lock_conn = _try_generation_lock(db, key)
+            if lock_conn is None:
+                continue
+            try:
+                current_referenced, _ = _referenced_generations(db, item_id)
+                if generation in current_referenced:
+                    continue
+                artifacts.delete_item(item_id, generation=generation)
+            finally:
+                _release_advisory_conn(lock_conn, key)
+        _, current_legacy = _referenced_generations(db, item_id)
+        if not legacy_referenced and not current_legacy:
+            artifacts.delete_legacy(item_id)
+    except Exception:
+        logger.warning("failed burst stale-generation cleanup for item %s", item_id)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +436,26 @@ def lease_job(
 # ---------------------------------------------------------------------------
 # Derived artifact upload
 # ---------------------------------------------------------------------------
+
+
+def _save_uploaded_artifact(
+    artifacts: ArtifactStore,
+    item_id: uuid.UUID,
+    kind: str,
+    tmp_path: Path,
+    suffix: str,
+    max_bytes: int,
+    generation: str,
+):
+    with open(tmp_path, "rb") as handle:
+        return artifacts.save_stream(
+            item_id,
+            kind,
+            handle,
+            suffix=suffix,
+            max_bytes=max_bytes,
+            generation=generation,
+        )
 
 
 @router.put("/jobs/{job_id}/artifacts/{kind}/{filename}")
@@ -442,15 +539,16 @@ async def upload_artifact(
             raise _error(400, "artifact_upload_failed", "Artifact upload failed") from None
 
         try:
-            with open(tmp_path, "rb") as handle:
-                record = artifacts.save_stream(
-                    item.id,
-                    kind,
-                    handle,
-                    suffix=suffix,
-                    max_bytes=max_bytes,
-                    generation=generation,
-                )
+            record = await run_in_threadpool(
+                _save_uploaded_artifact,
+                artifacts,
+                item.id,
+                kind,
+                tmp_path,
+                suffix,
+                max_bytes,
+                generation,
+            )
         except ArtifactTooLargeError:
             raise _error(413, "artifact_too_large", "Artifact exceeds size limit") from None
         except ArtifactValidationError:
@@ -504,7 +602,10 @@ def _number(
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _bad_payload(f"{field} must be a number or null")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise _bad_payload(f"{field} must be a finite number") from None
     if not math.isfinite(number) or number < minimum:
         raise _bad_payload(f"{field} must be finite and non-negative")
     if maximum is not None and number > maximum:
@@ -545,7 +646,7 @@ def _embedding(
         raise _bad_payload(f"{field} must be a list of numbers")
     try:
         return validate_embedding(value, dim=dim, field_name=field)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         raise _bad_payload(f"{field} must be a finite L2-normalized vector") from None
 
 
@@ -880,32 +981,51 @@ def _validate_complete_payload(
 # ---------------------------------------------------------------------------
 
 
+def _limit_complete_body(request: Request) -> None:
+    declared = request.headers.get("content-length")
+    if declared is None:
+        return
+    try:
+        if int(declared) > MAX_COMPLETE_BODY_BYTES:
+            raise _error(413, "payload_too_large", "Complete payload exceeds size limit")
+    except ValueError:
+        return
+
+
+def _complete_response_if_succeeded(
+    job: Job, payload: Any
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise _bad_payload("complete payload must be a JSON object")
+    job_file_id = (job.payload_json or {}).get("drive_file_id")
+    if payload.get("file_id") != job_file_id:
+        raise _conflict("file_mismatch", "Payload does not match completed job")
+    payload_revision = payload.get("revision")
+    job_revision = (job.payload_json or {}).get("revision")
+    if (
+        payload_revision is not None
+        and job_revision is not None
+        and str(payload_revision) != str(job_revision)
+    ):
+        raise _conflict("revision_mismatch", "Payload revision does not match job")
+    return {"job": _serialize_job(job), "idempotent": True}
+
+
 @router.post("/jobs/{job_id}/complete")
 def complete_job(
     job_id: str,
     request: Request,
     payload: dict[str, Any] = Body(...),
     settings: Settings = Depends(require_burst_token),
+    _body_limit: None = Depends(_limit_complete_body),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _ = _body_limit
     job = _load_job(db, job_id)
     if job.type != BURST_JOB_TYPE:
         raise _error(409, "job_type_invalid", "Job is not an index_media job")
     if job.status == JobStatus.succeeded.value:
-        if not isinstance(payload, dict):
-            raise _bad_payload("complete payload must be a JSON object")
-        job_file_id = (job.payload_json or {}).get("drive_file_id")
-        if payload.get("file_id") != job_file_id:
-            raise _conflict("file_mismatch", "Payload does not match completed job")
-        payload_revision = payload.get("revision")
-        job_revision = (job.payload_json or {}).get("revision")
-        if (
-            payload_revision is not None
-            and job_revision is not None
-            and str(payload_revision) != str(job_revision)
-        ):
-            raise _conflict("revision_mismatch", "Payload revision does not match job")
-        return {"job": _serialize_job(job), "idempotent": True}
+        return _complete_response_if_succeeded(job, payload)
     if job.status != JobStatus.running.value:
         raise _conflict("job_not_running", "Job is not running")
     worker_id = _require_worker_owner(request, job)
@@ -913,58 +1033,69 @@ def complete_job(
     item = _item_by_job_payload(db, job)
     if item is None:
         raise _conflict("item_missing", "Drive item not found")
-    if item.status in {
-        DriveItemStatus.deleted.value,
-        DriveItemStatus.trashed.value,
-    }:
-        _delete_generation(
-            _artifact_store(request, settings), item.id, _burst_generation(job)
-        )
-        raise _conflict("item_deleted", "Drive item is deleted or trashed")
+    item_id = item.id
+    file_id = item.drive_file_id
 
     artifacts_store = _artifact_store(request, settings)
     generation = _burst_generation(job)
-    try:
-        records = artifacts_store.list_item(item.id, generation=generation)
-    except (ArtifactValidationError, OSError):
-        raise _conflict("artifact_store_error", "Unable to read uploaded artifacts") from None
-    uploaded = {record.relpath: record for record in records}
-
-    try:
-        parsed = _validate_complete_payload(
-            payload,
-            job=job,
-            item=item,
-            settings=settings,
-            item_id=item.id,
-            generation=generation,
-            uploaded=uploaded,
-        )
-    except HTTPException:
-        _delete_generation(artifacts_store, item.id, generation)
-        raise
-
-    # Remove any uploaded files not referenced by the payload so each
-    # generation contains exactly the derived files that are committed.
-    referenced = parsed["referenced_paths"]
-    for relpath, record in uploaded.items():
-        if relpath not in referenced:
-            try:
-                record.path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    generation_key = _advisory_key("artifact-generation", item.id, generation)
+    generation_key = _advisory_key("artifact-generation", item_id, generation)
+    # Serialize complete/fail (and their cleanup) for the same attempt
+    # generation before reading uploads, validating, or committing.
     lock_conn = _acquire_generation_lock(db, generation_key)
     try:
         try:
             current_job = _load_job(db, job.id)
+            if current_job.type != BURST_JOB_TYPE:
+                raise _error(409, "job_type_invalid", "Job is not an index_media job")
             if current_job.status == JobStatus.succeeded.value:
-                return {"job": _serialize_job(current_job), "idempotent": True}
+                return _complete_response_if_succeeded(current_job, payload)
             if current_job.status != JobStatus.running.value:
                 raise _conflict("job_not_running", "Job is not running")
             if current_job.locked_by != worker_id:
                 raise _error(403, "job_not_owned", "Job is not owned by this worker")
+
+            item = _item_by_job_payload(db, current_job)
+            if item is None:
+                raise _conflict("item_missing", "Drive item not found")
+            if item.id != item_id:
+                raise _conflict("item_missing", "Drive item changed during completion")
+            if item.status in {
+                DriveItemStatus.deleted.value,
+                DriveItemStatus.trashed.value,
+            }:
+                raise _conflict("item_deleted", "Drive item is deleted or trashed")
+            if not _revision_matches_job(current_job, item):
+                raise _conflict(
+                    "revision_mismatch", "Drive item revision does not match job"
+                )
+
+            try:
+                records = artifacts_store.list_item(item.id, generation=generation)
+            except (ArtifactValidationError, OSError):
+                raise _conflict(
+                    "artifact_store_error", "Unable to read uploaded artifacts"
+                ) from None
+            uploaded = {record.relpath: record for record in records}
+
+            parsed = _validate_complete_payload(
+                payload,
+                job=current_job,
+                item=item,
+                settings=settings,
+                item_id=item.id,
+                generation=generation,
+                uploaded=uploaded,
+            )
+
+            # Remove any uploaded files not referenced by the payload so each
+            # generation contains exactly the derived files that are committed.
+            referenced = parsed["referenced_paths"]
+            for relpath, record in uploaded.items():
+                if relpath not in referenced:
+                    try:
+                        record.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             locked_item = db.scalar(
                 select(DriveItem)
@@ -982,7 +1113,9 @@ def complete_job(
             if not _revision_matches_job(current_job, locked_item):
                 raise _conflict("revision_mismatch", "Item revision does not match job")
             if parsed["revision"] != locked_item.revision:
-                raise _conflict("revision_mismatch", "Item revision changed during import")
+                raise _conflict(
+                    "revision_mismatch", "Item revision changed during import"
+                )
 
             _purge_derived_rows(db, locked_item.id)
             for artifact in parsed["artifacts"]:
@@ -1050,15 +1183,21 @@ def complete_job(
             response = {"job": _serialize_job(completed), "idempotent": False}
         except HTTPException:
             db.rollback()
-            _delete_generation(artifacts_store, item.id, generation)
+            _delete_own_generation(
+                db, artifacts_store, item_id, generation, job_id=job.id
+            )
             raise
         except (JobOwnershipError, JobNotFoundError, InvalidJobStateError):
             db.rollback()
-            _delete_generation(artifacts_store, item.id, generation)
+            _delete_own_generation(
+                db, artifacts_store, item_id, generation, job_id=job.id
+            )
             raise _conflict("job_conflict", "Job changed state during completion") from None
         except Exception:
             db.rollback()
-            _delete_generation(artifacts_store, item.id, generation)
+            _delete_own_generation(
+                db, artifacts_store, item_id, generation, job_id=job.id
+            )
             logger.exception("burst complete failed for job %s", job.id)
             raise _error(
                 500, "burst_complete_failed", "Failed to import burst results"
@@ -1066,8 +1205,8 @@ def complete_job(
         _cleanup_old_generations(
             db,
             artifacts_store,
-            item.id,
-            item.drive_file_id,
+            item_id,
+            file_id,
             exclude_job_id=job.id,
             keep_generation=generation,
         )
@@ -1126,14 +1265,61 @@ def fail_job(
     item = _item_by_job_payload(db, job)
     artifacts_store = _artifact_store(request, settings)
     generation = _burst_generation(job)
-    item_id = item.id if item is not None else None
+
+    if item is None:
+        try:
+            queue = JobQueue(db, settings=settings)
+            try:
+                failed = queue.fail(
+                    job.id,
+                    error,
+                    worker_id=worker_id,
+                    permanent=payload.permanent,
+                )
+            except (JobOwnershipError, JobNotFoundError, InvalidJobStateError):
+                raise _conflict(
+                    "job_conflict", "Job changed state during failure"
+                ) from None
+            return {"job": _serialize_job(failed)}
+        except HTTPException:
+            db.rollback()
+            raise
+        except Exception:
+            db.rollback()
+            logger.exception("burst fail handling failed for job %s", job.id)
+            raise _error(
+                500, "burst_fail_failed", "Failed to record burst failure"
+            ) from None
+
+    item_id = item.id
+    generation_key = _advisory_key("artifact-generation", item_id, generation)
+    # Serialize with complete for this attempt generation so a late/timeout
+    # fail can never delete a generation another request just committed.
+    lock_conn = _acquire_generation_lock(db, generation_key)
     try:
-        if item is not None:
+        state_changed = False
+        other_generation_rows = False
+        try:
+            current_job = _load_job(db, job.id)
+            if current_job.status == JobStatus.failed.value:
+                return {"job": _serialize_job(current_job), "idempotent": True}
+            if current_job.status != JobStatus.running.value:
+                raise _conflict("job_not_running", "Job is not running")
+            if current_job.locked_by != worker_id:
+                raise _error(403, "job_not_owned", "Job is not owned by this worker")
+
             locked_item = db.scalar(
                 select(DriveItem)
-                .where(DriveItem.id == item.id)
+                .where(DriveItem.id == item_id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
+            )
+            current_paths = db.scalars(
+                select(MediaArtifact.path).where(MediaArtifact.item_id == item_id)
+            ).all()
+            other_generation_rows = any(
+                _path_generation(path, item_id) != generation
+                for path in current_paths
             )
             state_changed = (
                 locked_item is None
@@ -1142,9 +1328,13 @@ def fail_job(
                     DriveItemStatus.deleted.value,
                     DriveItemStatus.trashed.value,
                 }
-                or not _revision_matches_job(job, locked_item)
+                or not _revision_matches_job(current_job, locked_item)
             )
-            if locked_item is not None and not state_changed:
+            if (
+                locked_item is not None
+                and not state_changed
+                and not other_generation_rows
+            ):
                 _purge_derived_rows(db, locked_item.id)
                 _clear_derived_item(locked_item)
                 locked_item.status = (
@@ -1154,38 +1344,53 @@ def fail_job(
                 )
                 locked_item.last_error = error
                 db.flush()
-        queue = JobQueue(db, settings=settings)
-        try:
-            failed = queue.fail(
-                job.id,
-                error,
-                worker_id=worker_id,
-                permanent=payload.permanent,
+            # When the item revision changed, it was deleted/trashed, or
+            # another concurrent job committed derived rows, preserve that
+            # newer committed state and only clean our own attempt below.
+            queue = JobQueue(db, settings=settings)
+            try:
+                failed = queue.fail(
+                    job.id,
+                    error,
+                    worker_id=worker_id,
+                    permanent=payload.permanent,
+                )
+            except (JobOwnershipError, JobNotFoundError, InvalidJobStateError):
+                raise _conflict(
+                    "job_conflict", "Job changed state during failure"
+                ) from None
+            response = {"job": _serialize_job(failed)}
+        except HTTPException:
+            db.rollback()
+            _delete_own_generation(
+                db, artifacts_store, item_id, generation, job_id=job.id
             )
-        except (JobOwnershipError, JobNotFoundError, InvalidJobStateError):
-            raise _conflict("job_conflict", "Job changed state during failure") from None
-        response = {"job": _serialize_job(failed)}
-    except HTTPException:
-        db.rollback()
-        _delete_generation(artifacts_store, item_id, generation)
-        raise
-    except Exception:
-        db.rollback()
-        _delete_generation(artifacts_store, item_id, generation)
-        logger.exception("burst fail handling failed for job %s", job.id)
-        raise _error(500, "burst_fail_failed", "Failed to record burst failure") from None
+            raise
+        except Exception:
+            db.rollback()
+            _delete_own_generation(
+                db, artifacts_store, item_id, generation, job_id=job.id
+            )
+            logger.exception("burst fail handling failed for job %s", job.id)
+            raise _error(
+                500, "burst_fail_failed", "Failed to record burst failure"
+            ) from None
 
-    _delete_generation(artifacts_store, item_id, generation)
-    if item is not None:
-        _cleanup_old_generations(
-            db,
-            artifacts_store,
-            item.id,
-            item.drive_file_id,
-            exclude_job_id=job.id,
-            keep_generation=None,
+        _delete_own_generation(
+            db, artifacts_store, item_id, generation, job_id=job.id
         )
-    return response
+        if not state_changed and not other_generation_rows:
+            _cleanup_old_generations(
+                db,
+                artifacts_store,
+                item_id,
+                item.drive_file_id,
+                exclude_job_id=job.id,
+                keep_generation=None,
+            )
+        return response
+    finally:
+        _release_advisory_conn(lock_conn, generation_key)
 
 
 __all__ = [

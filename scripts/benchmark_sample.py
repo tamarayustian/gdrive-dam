@@ -57,15 +57,19 @@ def _number(
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BenchmarkInputError(f"{key} must be a number")
-    if not math.isfinite(float(value)):
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        raise BenchmarkInputError(f"{key} must be finite") from None
+    if not math.isfinite(numeric):
         raise BenchmarkInputError(f"{key} must be finite")
-    if minimum is not None and float(value) < minimum:
+    if minimum is not None and numeric < minimum:
         raise BenchmarkInputError(f"{key} must be >= {minimum}")
     if integer:
-        if float(value) != int(value):
+        if numeric != int(numeric):
             raise BenchmarkInputError(f"{key} must be an integer")
-        return int(value)
-    return float(value)
+        return int(numeric)
+    return numeric
 
 
 def evaluate(
@@ -154,7 +158,10 @@ def evaluate(
             gb_value = float(
                 _number(metrics, "total_original_gb", minimum=0.000001)
             )
-            total_original_bytes = int(round(gb_value * BYTES_PER_GB))
+            scaled = gb_value * BYTES_PER_GB
+            if not math.isfinite(scaled):
+                raise BenchmarkInputError("total_original_gb is too large")
+            total_original_bytes = int(round(scaled))
         else:
             total_original_bytes = None
 
@@ -241,7 +248,13 @@ def evaluate(
     )
 
     derived_ratio = sample_derived_bytes / sample_original_bytes
-    derived_total_bytes = float(total_original_bytes) * derived_ratio
+    try:
+        total_original_float = float(total_original_bytes)
+    except (OverflowError, ValueError):
+        raise BenchmarkInputError("library byte size is too large") from None
+    if not math.isfinite(total_original_float):
+        raise BenchmarkInputError("library byte size is too large")
+    derived_total_bytes = total_original_float * derived_ratio
     index_total_bytes = (sample_index_bytes / sample_files) * total_files
     storage_bytes = derived_total_bytes + index_total_bytes
     estimated_storage_gb = storage_bytes / BYTES_PER_GB

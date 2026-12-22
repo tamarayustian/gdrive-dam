@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -158,6 +159,22 @@ class Settings(BaseSettings):
     def _positive_burst_timings(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("burst timings must be positive")
+        return value
+
+    @field_validator("indexing_budget_cap_hkd")
+    @classmethod
+    def _bounded_indexing_budget(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0 or value > 12000:
+            raise ValueError(
+                "indexing_budget_cap_hkd must be positive and at most 12000 (hard HKD cap)"
+            )
+        return value
+
+    @field_validator("monthly_budget_threshold_hkd")
+    @classmethod
+    def _positive_monthly_budget(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("monthly_budget_threshold_hkd must be positive and finite")
         return value
 
     @field_validator("job_retry_backoff_seconds", mode="before")

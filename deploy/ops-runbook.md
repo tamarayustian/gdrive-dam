@@ -281,10 +281,14 @@ used: models run locally on the rented burst host.
   go-live):
   ```bash
   docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env \
-    exec app bash scripts/restore_smoke.sh
+    exec -e AGE_IDENTITY_FILE=/srv/secrets/dam-backup-identity.txt \
+    -e BACKUP_FILE=/srv/backups/db-YYYYMMDDTHHMMSSZ.dump.age \
+    app bash scripts/restore_smoke.sh
   ```
   with `BACKUP_FILE`, `AGE_IDENTITY_FILE` (mounted only during test),
-  `DATABASE_URL`/`RESTORE_ADMIN_URL`. It refuses production targets, decrypts
+  `DATABASE_URL`/`RESTORE_ADMIN_URL` (admin URL database must be `postgres`).
+  If backup.sh's sibling `SHA256SUMS-<timestamp>` exists it verifies the dump
+  checksum before decrypting. It refuses production targets, decrypts
   to a private temp dir, creates a temporary
   `google_drive_dam_restore_smoke_*` database, restores with
   `pg_restore --exit-on-error`, verifies all expected tables plus

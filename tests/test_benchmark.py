@@ -199,6 +199,17 @@ def test_benchmark_cap_is_hard_capped_at_12000_and_validates_inputs(tmp_path: Pa
     bad_json = run_benchmark("--sample", "5", "--metrics-json", "{not json")
     assert bad_json.returncode != 0
 
+    # Huge integers must be rejected cleanly (no OverflowError traceback).
+    huge_int_json = (
+        '{"sample_seconds": 1, "sample_original_bytes": '
+        + ("1" + "0" * 400)
+        + ', "sample_derived_bytes": 0, "sample_index_bytes": 0}'
+    )
+    huge = run_benchmark("--sample", "1", "--metrics-json", huge_int_json)
+    assert huge.returncode != 0
+    assert "Traceback" not in huge.stderr
+    assert "finite" in huge.stderr.lower() or "benchmark error" in huge.stderr.lower()
+
 
 def test_benchmark_extrapolates_library_size_from_bytes_or_files(tmp_path: Path):
     metrics = base_metrics()
@@ -313,3 +324,43 @@ def test_backup_and_restore_scripts_syntax_and_actionable_missing_tool_errors(
     assert refused.returncode != 0
     combined = (refused.stdout + refused.stderr).lower()
     assert "refus" in combined or "production" in combined or "prod" in combined
+
+    # Unsafe admin target (not the postgres maintenance DB) is refused before
+    # attempting to run missing tools.
+    admin_env = {
+        **env,
+        "BACKUP_FILE": str(tmp_path / "missing.age"),
+        "AGE_IDENTITY_FILE": str(tmp_path / "identity.txt"),
+        "RESTORE_ADMIN_URL": "postgresql://user:pass@localhost:5432/google_drive_dam",
+    }
+    admin_refused = subprocess.run(
+        [bash, str(RESTORE_SCRIPT)],
+        env=admin_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert admin_refused.returncode != 0
+    admin_output = (admin_refused.stdout + admin_refused.stderr).lower()
+    assert "postgres" in admin_output or "admin" in admin_output
+    assert "traceback" not in admin_output
+
+
+def test_config_enforces_budget_cap_and_positive_threshold():
+    from app.config import Settings
+
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, indexing_budget_cap_hkd=12000.01)
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, indexing_budget_cap_hkd=0)
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, monthly_budget_threshold_hkd=0)
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, model_provider="external-ai")
+    ok = Settings(
+        _env_file=None,
+        indexing_budget_cap_hkd=12000,
+        monthly_budget_threshold_hkd=150,
+    )
+    assert ok.indexing_budget_cap_hkd == 12000
+    assert ok.monthly_budget_threshold_hkd == 150
