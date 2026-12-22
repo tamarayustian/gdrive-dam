@@ -61,6 +61,7 @@ class LocalWorker:
         self.queue = queue if queue is not None else JobQueue(db, settings=self.settings)
         self.temp_root = Path(temp_root) if temp_root is not None else None
         self._stop_event = threading.Event()
+        self._active_stop_event: threading.Event | None = None
 
     # Lazy dependency access ------------------------------------------------
 
@@ -91,10 +92,8 @@ class LocalWorker:
         worker_id: str,
         types: Iterable[str] | str = (INDEX_MEDIA_JOB_TYPE,),
     ) -> ProcessedResult | None:
-        job = self.queue.claim(worker_id, types)
-        if job is None:
-            return None
-        job_id = job.id
+        # Resolve dependencies before claiming so a misconfigured model/source
+        # or artifact store cannot orphan a running job until the stale lease.
         context = ProcessingContext(
             db=self.db,
             source=self._get_source(),
@@ -104,6 +103,10 @@ class LocalWorker:
             worker_id=worker_id,
             temp_root=self.temp_root,
         )
+        job = self.queue.claim(worker_id, types)
+        if job is None:
+            return None
+        job_id = job.id
         try:
             result = process_media(job, context)
         except InvalidMediaError as exc:
@@ -156,9 +159,11 @@ class LocalWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._active_stop_event is not None:
+            self._active_stop_event.set()
 
     def request_stop(self) -> None:
-        self._stop_event.set()
+        self.stop()
 
     def run_forever(
         self,
@@ -171,6 +176,7 @@ class LocalWorker:
     ) -> None:
         """Poll for jobs until stopped or SIGTERM/SIGINT is received."""
         stop = stop_event if stop_event is not None else self._stop_event
+        self._active_stop_event = stop
         poll = max(float(poll_seconds), 0.001)
         type_list = [types] if isinstance(types, str) else list(types)
         previous_handlers: dict[int, Any] = {}
@@ -198,6 +204,8 @@ class LocalWorker:
                     if stop.wait(poll):
                         break
         finally:
+            if self._active_stop_event is stop:
+                self._active_stop_event = None
             for sig, handler in previous_handlers.items():
                 try:
                     signal.signal(sig, handler)

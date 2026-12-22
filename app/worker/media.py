@@ -63,6 +63,14 @@ class UnsupportedMediaError(InvalidMediaError):
     """The media MIME type/filename is not a supported photo or video."""
 
 
+class MediaTooLargeError(InvalidMediaError):
+    """Derived media (e.g. a video proxy) exceeds the configured size limit."""
+
+
+class MediaProcessingTimeoutError(InvalidMediaError):
+    """Deterministic local transcode/frame extraction timeout."""
+
+
 @dataclass(frozen=True)
 class MediaMetadata:
     capture_time: datetime | None
@@ -405,7 +413,13 @@ def _open_image(stream: Any) -> Image.Image:
             img = Image.open(stream)
         img.load()
         return img
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
         raise InvalidMediaError(f"invalid image media: {exc}") from exc
 
 
@@ -417,7 +431,12 @@ def _coerce_image(img: Any) -> Image.Image:
             return Image.open(io.BytesIO(bytes(img)))
         if isinstance(img, (str, Path)):
             return Image.open(img)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        ValueError,
+    ) as exc:
         raise InvalidMediaError(f"invalid image media: {exc}") from exc
     raise TypeError("img must be a PIL.Image, bytes or path")
 
@@ -525,7 +544,10 @@ def make_thumbnail(img: Any, max_px: int = 480) -> bytes:
         source.load()
     except Exception as exc:
         raise InvalidMediaError(f"invalid image media: {exc}") from exc
-    work = _to_rgb_display(source)
+    try:
+        work = _to_rgb_display(source)
+    except Exception as exc:
+        raise InvalidMediaError(f"invalid image media: {exc}") from exc
     width, height = work.size
     max_dim = max(width, height)
     if max_dim > max_px:
@@ -600,6 +622,10 @@ def make_video_proxy(
         "veryfast",
         "-crf",
         "28",
+        "-maxrate",
+        "1500k",
+        "-bufsize",
+        "3000k",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -623,7 +649,13 @@ def make_video_proxy(
             "ffmpeg executable not found; install ffmpeg for video proxies"
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("ffmpeg timed out while generating video proxy") from exc
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise MediaProcessingTimeoutError(
+            "video proxy generation timed out; classify media as failed"
+        ) from exc
     except OSError as exc:
         raise RuntimeError(f"failed to execute ffmpeg: {exc}") from exc
     if result.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
@@ -726,7 +758,7 @@ def _extract_frame_jpeg(path: Path, timestamp_s: float) -> bytes:
                     "ffmpeg executable not found; install ffmpeg for frame extraction"
                 ) from exc
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
+                raise MediaProcessingTimeoutError(
                     "ffmpeg timed out while extracting video frame"
                 ) from exc
             except OSError as exc:

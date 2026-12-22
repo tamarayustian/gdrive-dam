@@ -11,6 +11,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,13 +29,19 @@ from app.models import (
     FaceObservation,
     Job,
     MediaArtifact,
+    utcnow,
 )
-from app.worker.analyzer import FaceDetection, FakeAnalyzer
-from app.worker.artifacts import ArtifactStore
+from app.worker.analyzer import (
+    FaceDetection,
+    FakeAnalyzer,
+    ModelConfigurationError,
+)
+from app.worker.artifacts import ArtifactStore, ArtifactTooLargeError
 from app.worker.local_worker import LocalWorker
 from app.worker.media import (
     MediaMetadata,
     MediaProbe,
+    MediaProcessingTimeoutError,
     extract_video_frames,
     make_thumbnail,
     make_video_proxy,
@@ -772,9 +779,9 @@ def test_reprocess_removes_previous_derived_artifacts_and_rows(
     delete_calls: list[Any] = []
     original_delete = artifact_store.delete_item
 
-    def tracked_delete(item_id: Any) -> None:
+    def tracked_delete(item_id: Any, **kwargs: Any) -> None:
         delete_calls.append(item_id)
-        original_delete(item_id)
+        original_delete(item_id, **kwargs)
 
     artifact_store.delete_item = tracked_delete  # type: ignore[method-assign]
     temp_root = tmp_path / "reprocess-temp"
@@ -1233,3 +1240,708 @@ def test_video_frame_count_env_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     assert loaded.video_frame_count == 4
     direct = Settings(_env_file=None, video_frame_count=3)
     assert direct.video_frame_count == 3
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 regressions: setup failure, guarded cleanup, concurrency,
+# streamed/oversized proxies and generation-scoped artifacts
+# ---------------------------------------------------------------------------
+
+
+class MutatingAnalyzer(FakeAnalyzer):
+    def __init__(self, action: Any, error: BaseException) -> None:
+        super().__init__(
+            caption="mutating caption",
+            detections=[_face_detection()],
+        )
+        self._action = action
+        self._error = error
+
+    def caption(self, img: Any) -> str:
+        self._action()
+        raise self._error
+
+
+def test_local_worker_dependency_setup_failure_does_not_claim_job(
+    db_session: Session,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    artifact_store: ArtifactStore,
+) -> None:
+    jpg = make_jpeg()
+    item, job = _seed_drive_item(db_session, jpg, "setup-fail-1")
+    fake_drive.add("setup-fail-1", jpg)
+    bad_settings = settings.model_copy(
+        update={"model_embedding_id": "https://external.example/model"}
+    )
+    worker = LocalWorker(
+        db_session,
+        fake_drive,
+        analyzer=None,
+        artifacts=artifact_store,
+        settings=bad_settings,
+    )
+    with pytest.raises(ModelConfigurationError):
+        worker.run_once("worker-bad-config")
+    db_session.expire_all()
+    stored_job = db_session.get(Job, job.id)
+    assert stored_job is not None
+    assert stored_job.status == "queued"
+    assert stored_job.attempts == 0
+    assert stored_job.locked_by is None
+    assert stored_job.locked_at is None
+    assert stored_job.last_error is None
+    stored_item = db_session.get(DriveItem, item.id)
+    assert stored_item is not None and stored_item.status == "indexing"
+    assert artifact_store.list_item(item.id) == []
+
+
+def test_local_worker_stop_sets_injected_stop_event(
+    db_session: Session,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    fake_analyzer: FakeAnalyzer,
+    artifact_store: ArtifactStore,
+) -> None:
+    worker = LocalWorker(
+        db_session,
+        fake_drive,
+        fake_analyzer,
+        artifact_store,
+        settings=settings,
+    )
+    injected = threading.Event()
+    thread = threading.Thread(
+        target=lambda: worker.run_forever(
+            "worker-injected",
+            poll_seconds=0.02,
+            stop_event=injected,
+            install_signal_handlers=False,
+        ),
+        daemon=True,
+    )
+    thread.start()
+    time.sleep(0.05)
+    worker.stop()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert injected.is_set()
+
+
+@pytest.mark.parametrize(
+    "status,error",
+    [
+        ("deleted", RuntimeError("transient failure after deletion")),
+        (
+            "trashed",
+            InvalidMediaError("invalid image media: trashed while running"),
+        ),
+    ],
+)
+def test_failure_cleanup_preserves_deleted_or_trashed_item_state(
+    db_session: Session,
+    engine: Any,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+    status: str,
+    error: BaseException,
+) -> None:
+    jpg = make_jpeg()
+    item, job = _seed_drive_item(
+        db_session, jpg, f"state-{status}", revision="1"
+    )
+    fake_drive.add(f"state-{status}", jpg)
+    temp_root = tmp_path / f"temp-{status}"
+
+    def mark_state() -> None:
+        with Session(engine, expire_on_commit=False) as other:
+            row = other.get(DriveItem, item.id)
+            assert row is not None
+            row.status = status
+            row.last_error = f"sync marked {status}"
+            other.commit()
+
+    analyzer = MutatingAnalyzer(mark_state, error)
+    with pytest.raises(type(error)):
+        process_media(
+            job,
+            _make_ctx(
+                db_session,
+                fake_drive,
+                analyzer,
+                artifact_store,
+                settings,
+                temp_root=temp_root,
+            ),
+        )
+    db_session.expire_all()
+    stored = db_session.get(DriveItem, item.id)
+    assert stored is not None
+    assert stored.status == status
+    assert stored.last_error == f"sync marked {status}"
+    assert stored.visual_embedding is None
+    assert stored.indexed_at is None
+    assert db_session.scalar(select(func.count()).select_from(AutoAnnotation)) == 0
+    assert db_session.scalar(select(func.count()).select_from(FaceObservation)) == 0
+    assert db_session.scalar(select(func.count()).select_from(MediaArtifact)) == 0
+    assert artifact_store.list_item(item.id) == []
+    assert _derived_files(settings) == []
+    assert not temp_root.exists()
+
+
+def test_failure_cleanup_preserves_newer_revision_rows_and_artifacts(
+    db_session: Session,
+    engine: Any,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+) -> None:
+    jpg = make_jpeg()
+    item, job = _seed_drive_item(db_session, jpg, "newer-rev-1", revision="2")
+    fake_drive.add("newer-rev-1", jpg)
+    newer_generation = "f" * 32
+    temp_root = tmp_path / "newer-rev-temp"
+    saved_newer: dict[str, Any] = {}
+
+    def publish_newer_revision() -> None:
+        record = artifact_store.save_bytes(
+            item.id,
+            "thumbnail",
+            b"newer-revision-thumbnail",
+            suffix=".jpg",
+            generation=newer_generation,
+        )
+        saved_newer["record"] = record
+        with Session(engine, expire_on_commit=False) as other:
+            row = other.get(DriveItem, item.id)
+            assert row is not None
+            row.revision = "3"
+            row.status = "ready"
+            row.indexed_at = utcnow()
+            row.visual_embedding = [1.0] + [0.0] * 511
+            row.last_error = None
+            other.add(
+                MediaArtifact(
+                    item_id=item.id,
+                    kind="thumbnail",
+                    path=record.relpath,
+                )
+            )
+            other.add(
+                AutoAnnotation(
+                    item_id=item.id,
+                    description="newer revision caption",
+                    embedding=[1.0] + [0.0] * 511,
+                    model="newer-model",
+                    prompt_version="9",
+                )
+            )
+            other.commit()
+
+    analyzer = MutatingAnalyzer(
+        publish_newer_revision,
+        InvalidMediaError("invalid image media: simulated old revision failure"),
+    )
+    with pytest.raises(InvalidMediaError):
+        process_media(
+            job,
+            _make_ctx(
+                db_session,
+                fake_drive,
+                analyzer,
+                artifact_store,
+                settings,
+                temp_root=temp_root,
+            ),
+        )
+    db_session.expire_all()
+    stored = db_session.get(DriveItem, item.id)
+    assert stored is not None
+    assert stored.revision == "3"
+    assert stored.status == "ready"
+    assert stored.last_error is None
+    assert stored.visual_embedding is not None
+    assert stored.indexed_at is not None
+    newer_record = saved_newer["record"]
+    assert newer_record.path.exists()
+    assert artifact_store.list_generations(item.id) == [newer_generation]
+    assert artifact_store.read_bytes(newer_record.relpath) == b"newer-revision-thumbnail"
+    artifacts = db_session.scalars(
+        select(MediaArtifact).where(MediaArtifact.item_id == item.id)
+    ).all()
+    assert len(artifacts) == 1 and artifacts[0].path == newer_record.relpath
+    annotations = db_session.scalars(
+        select(AutoAnnotation).where(AutoAnnotation.item_id == item.id)
+    ).all()
+    assert len(annotations) == 1
+    assert annotations[0].description == "newer revision caption"
+    assert sorted(_derived_files(settings)) == [newer_record.path]
+    assert not temp_root.exists()
+
+
+def test_concurrent_same_revision_jobs_are_generation_scoped_without_duplicates(
+    db_session: Session,
+    engine: Any,
+    settings: Settings,
+    fake_analyzer: FakeAnalyzer,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _block_network(monkeypatch)
+    jpg = make_jpeg()
+    item, job_a = _seed_drive_item(db_session, jpg, "concurrent-same-1")
+    job_a_id = job_a.id
+    entered = threading.Event()
+    release = threading.Event()
+
+    class PausingAnalyzer(FakeAnalyzer):
+        def __init__(self) -> None:
+            super().__init__(
+                caption="pausing caption",
+                detections=[_face_detection()],
+            )
+
+        def caption(self, img: Any) -> str:
+            entered.set()
+            assert release.wait(timeout=10)
+            return "pausing caption"
+
+    outcomes: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def run_a() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            ctx = _make_ctx(
+                session,
+                FakeDriveSource({"concurrent-same-1": jpg}),
+                PausingAnalyzer(),
+                artifact_store,
+                settings,
+                temp_root=tmp_path / "concurrent-temp-a",
+            )
+            outcomes["a"] = process_media(job_a_id, ctx)
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+        finally:
+            session.close()
+
+    thread_a = threading.Thread(target=run_a)
+    thread_a.start()
+    assert entered.wait(timeout=10)
+
+    job_b = JobQueue(db_session).enqueue(
+        "index_media",
+        {
+            "drive_file_id": "concurrent-same-1",
+            "drive_id": "drive-main",
+            "revision": "1",
+        },
+        dedupe_key="index_media:concurrent-same-1:1:reprocess:1",
+        max_attempts=3,
+    )
+    db_session.commit()
+    session_b = Session(engine, expire_on_commit=False)
+    try:
+        ctx_b = _make_ctx(
+            session_b,
+            FakeDriveSource({"concurrent-same-1": jpg}),
+            fake_analyzer,
+            artifact_store,
+            settings,
+            temp_root=tmp_path / "concurrent-temp-b",
+        )
+        result_b = process_media(job_b.id, ctx_b)
+    finally:
+        session_b.close()
+    assert result_b is not None
+    release.set()
+    thread_a.join(timeout=20)
+    assert not thread_a.is_alive()
+    assert errors == []
+    result_a = outcomes.get("a")
+    assert result_a is not None
+
+    db_session.expire_all()
+    stored = db_session.get(DriveItem, item.id)
+    assert stored is not None and stored.status == "ready"
+    annotations = db_session.scalars(
+        select(AutoAnnotation).where(AutoAnnotation.item_id == item.id)
+    ).all()
+    assert len(annotations) == 1
+    faces = db_session.scalars(
+        select(FaceObservation).where(FaceObservation.item_id == item.id)
+    ).all()
+    assert len(faces) == 1
+    artifact_rows = db_session.scalars(
+        select(MediaArtifact).where(MediaArtifact.item_id == item.id)
+    ).all()
+    assert len(artifact_rows) == 1
+    records = artifact_store.list_item(item.id)
+    assert len(records) == 1
+    assert {row.path for row in artifact_rows} == {record.relpath for record in records}
+    assert artifact_store.exists(artifact_rows[0].path)
+    assert len(artifact_store.list_generations(item.id)) == 1
+    assert artifact_rows[0].path == result_a.artifacts[0].path
+    assert not (tmp_path / "concurrent-temp-a").exists()
+    assert not (tmp_path / "concurrent-temp-b").exists()
+
+
+def test_concurrent_older_revision_does_not_delete_newer_revision_artifacts(
+    db_session: Session,
+    engine: Any,
+    settings: Settings,
+    fake_analyzer: FakeAnalyzer,
+    artifact_store: ArtifactStore,
+    tmp_path: Path,
+) -> None:
+    jpg = make_jpeg()
+    item, job_a = _seed_drive_item(
+        db_session, jpg, "concurrent-rev-1", revision="1"
+    )
+    job_a_id = job_a.id
+    entered = threading.Event()
+    release = threading.Event()
+
+    class PausingAnalyzer(FakeAnalyzer):
+        def __init__(self) -> None:
+            super().__init__(caption="old revision", detections=[_face_detection()])
+
+        def caption(self, img: Any) -> str:
+            entered.set()
+            assert release.wait(timeout=10)
+            return "old revision"
+
+    outcomes: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def run_old() -> None:
+        session = Session(engine, expire_on_commit=False)
+        try:
+            ctx = _make_ctx(
+                session,
+                FakeDriveSource({"concurrent-rev-1": jpg}),
+                PausingAnalyzer(),
+                artifact_store,
+                settings,
+                temp_root=tmp_path / "rev-old-temp",
+            )
+            outcomes["old"] = process_media(job_a_id, ctx)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            session.close()
+
+    thread_old = threading.Thread(target=run_old)
+    thread_old.start()
+    assert entered.wait(timeout=10)
+
+    row = db_session.get(DriveItem, item.id)
+    assert row is not None
+    row.revision = "2"
+    row.status = "indexing"
+    db_session.commit()
+    job_b = JobQueue(db_session).enqueue(
+        "index_media",
+        {
+            "drive_file_id": "concurrent-rev-1",
+            "drive_id": "drive-main",
+            "revision": "2",
+        },
+        dedupe_key="index_media:concurrent-rev-1:2",
+        max_attempts=3,
+    )
+    db_session.commit()
+    session_b = Session(engine, expire_on_commit=False)
+    try:
+        ctx_b = _make_ctx(
+            session_b,
+            FakeDriveSource({"concurrent-rev-1": jpg}),
+            fake_analyzer,
+            artifact_store,
+            settings,
+            temp_root=tmp_path / "rev-new-temp",
+        )
+        result_new = process_media(job_b.id, ctx_b)
+    finally:
+        session_b.close()
+    assert result_new is not None
+    release.set()
+    thread_old.join(timeout=20)
+    assert not thread_old.is_alive()
+    assert errors == []
+    assert outcomes.get("old") is None
+
+    db_session.expire_all()
+    stored = db_session.get(DriveItem, item.id)
+    assert stored is not None
+    assert stored.revision == "2" and stored.status == "ready"
+    artifact_rows = db_session.scalars(
+        select(MediaArtifact).where(MediaArtifact.item_id == item.id)
+    ).all()
+    assert len(artifact_rows) == 1
+    assert artifact_rows[0].path == result_new.artifacts[0].path
+    assert artifact_store.exists(artifact_rows[0].path)
+    records = artifact_store.list_item(item.id)
+    assert len(records) == 1
+    assert [record.relpath for record in records] == [result_new.artifacts[0].path]
+    assert len(artifact_store.list_generations(item.id)) == 1
+    assert not (tmp_path / "rev-old-temp").exists()
+    assert not (tmp_path / "rev-new-temp").exists()
+
+
+def test_artifact_store_generation_scoping_and_streaming_limits(
+    tmp_path: Path,
+) -> None:
+    store = ArtifactStore(tmp_path / "derived", max_bytes=4096)
+    item_id = uuid.uuid4()
+    gen1 = "a" * 32
+    gen2 = "b" * 32
+    rec1 = store.save_bytes(
+        item_id, "thumbnail", b"one", suffix=".jpg", generation=gen1
+    )
+    assert rec1.generation == gen1
+    assert rec1.relpath.startswith(f"{item_id}/{gen1}/thumbnail/")
+    rec2 = store.save_bytes(
+        item_id, "thumbnail", b"two", suffix=".jpg", generation=gen2
+    )
+    assert rec2.generation == gen2
+    assert store.list_generations(item_id) == [gen1, gen2]
+    assert {record.relpath for record in store.list_item(item_id)} == {
+        rec1.relpath,
+        rec2.relpath,
+    }
+    assert [
+        record.relpath for record in store.list_item(item_id, generation=gen1)
+    ] == [rec1.relpath]
+    assert store.read_bytes(rec1.relpath) == b"one"
+
+    class ChunkStream:
+        def __init__(self, data: bytes, chunk_size: int = 512) -> None:
+            self._data = data
+            self._chunk_size = chunk_size
+            self._position = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if self._position >= len(self._data):
+                return b""
+            limit = self._chunk_size
+            if size is not None and size > 0:
+                limit = min(limit, size)
+            chunk = self._data[self._position : self._position + limit]
+            self._position += len(chunk)
+            return chunk
+
+    proxy_data = b"proxy-bytes-" * 250
+    stream_rec = store.save_stream(
+        item_id,
+        "video_proxy",
+        ChunkStream(proxy_data),
+        suffix=".mp4",
+        generation=gen1,
+    )
+    assert stream_rec.size == len(proxy_data)
+    assert stream_rec.sha256 == hashlib.sha256(proxy_data).hexdigest()
+    assert store.read_bytes(stream_rec.relpath) == proxy_data
+
+    files_before = sorted(
+        path for path in (tmp_path / "derived").rglob("*") if path.is_file()
+    )
+    with pytest.raises(ArtifactTooLargeError):
+        store.save_stream(
+            item_id,
+            "video_proxy",
+            ChunkStream(b"x" * 4097),
+            suffix=".mp4",
+            generation=gen1,
+        )
+    files_after = sorted(
+        path for path in (tmp_path / "derived").rglob("*") if path.is_file()
+    )
+    assert files_after == files_before
+    assert not [
+        path for path in (tmp_path / "derived").rglob("*") if path.name.startswith(".tmp-")
+    ]
+    with pytest.raises(ValueError):
+        store.save_bytes(
+            item_id, "thumbnail", b"x", suffix=".jpg", generation="../evil"
+        )
+    with pytest.raises(ValueError):
+        store.list_item(item_id, generation="../evil")
+    with pytest.raises(ValueError):
+        store.delete_item(item_id, generation="../evil")
+
+    store.delete_item(item_id, generation=gen1)
+    assert store.list_item(item_id, generation=gen1) == []
+    assert store.list_generations(item_id) == [gen2]
+    assert store.read_bytes(rec2.relpath) == b"two"
+    legacy = store.save_bytes(item_id, "poster", b"legacy", suffix=".jpg")
+    store.delete_legacy(item_id)
+    assert not legacy.path.exists()
+    assert store.read_bytes(rec2.relpath) == b"two"
+    store.delete_item(item_id)
+    assert store.list_item(item_id) == []
+
+
+def test_video_process_file_streams_proxy_without_in_memory_read(
+    settings: Settings,
+    fake_analyzer: FakeAnalyzer,
+    video_bytes: bytes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StreamingRecordingSink:
+        def __init__(self) -> None:
+            self.byte_saves: list[dict[str, Any]] = []
+            self.path_saves: list[dict[str, Any]] = []
+
+        def save_artifact(
+            self,
+            kind: str,
+            filename: str,
+            content: bytes,
+            *,
+            frame_time_s: float | None = None,
+        ) -> str:
+            self.byte_saves.append(
+                {
+                    "kind": kind,
+                    "filename": filename,
+                    "content": bytes(content),
+                    "frame_time_s": frame_time_s,
+                }
+            )
+            return f"fake://{kind}/{filename}"
+
+        def save_artifact_path(
+            self,
+            kind: str,
+            filename: str,
+            source_path: Path,
+            *,
+            frame_time_s: float | None = None,
+        ) -> str:
+            digest = hashlib.sha256()
+            size = 0
+            with open(source_path, "rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+            self.path_saves.append(
+                {
+                    "kind": kind,
+                    "filename": filename,
+                    "size": size,
+                    "sha256": digest.hexdigest(),
+                    "frame_time_s": frame_time_s,
+                }
+            )
+            return f"fake://{kind}/{filename}"
+
+    def forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("proxy was read into memory with Path.read_bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_read_bytes)
+    sink = StreamingRecordingSink()
+    temp_root = tmp_path / "stream-temp"
+    item = DriveItemInfo(
+        file_id="stream-video-1",
+        drive_id="drive-main",
+        name="service.mp4",
+        mime="video/mp4",
+        size=len(video_bytes),
+        revision="1",
+    )
+    payload = process_file(
+        item,
+        io.BytesIO(video_bytes),
+        fake_analyzer,
+        sink,
+        settings=settings,
+        temp_root=temp_root,
+    )
+    assert [artifact.kind for artifact in payload.artifacts] == [
+        "video_proxy",
+        "poster",
+    ]
+    assert [entry["kind"] for entry in sink.path_saves] == ["video_proxy"]
+    assert sink.path_saves[0]["filename"] == "proxy.mp4"
+    assert sink.path_saves[0]["size"] > 0
+    assert [entry["kind"] for entry in sink.byte_saves] == ["poster"]
+    assert not temp_root.exists()
+
+
+def test_oversized_proxy_is_permanent_failure_and_cleans_up(
+    db_session: Session,
+    settings: Settings,
+    fake_drive: FakeDriveSource,
+    fake_analyzer: FakeAnalyzer,
+    tmp_path: Path,
+    video_bytes: bytes,
+) -> None:
+    small_store = ArtifactStore(settings.derived_root, max_bytes=1024)
+    item, job = _seed_drive_item(
+        db_session,
+        video_bytes,
+        "oversize-video-1",
+        mime="video/mp4",
+        name="big.mp4",
+    )
+    fake_drive.add("oversize-video-1", video_bytes)
+    temp_root = tmp_path / "oversize-temp"
+    worker = LocalWorker(
+        db_session,
+        fake_drive,
+        fake_analyzer,
+        small_store,
+        settings=settings,
+        temp_root=temp_root,
+    )
+    assert worker.run_once("worker-oversize") is None
+    db_session.expire_all()
+    stored_job = db_session.get(Job, job.id)
+    assert stored_job is not None
+    assert stored_job.status == "failed"
+    assert stored_job.attempts == 1
+    assert stored_job.locked_by is None
+    assert stored_job.last_error is not None
+    assert "exceeds" in stored_job.last_error.lower()
+    stored_item = db_session.get(DriveItem, item.id)
+    assert stored_item is not None
+    assert stored_item.status == "failed"
+    assert stored_item.last_error is not None
+    assert "exceeds" in stored_item.last_error.lower()
+    assert stored_item.visual_embedding is None
+    assert small_store.list_item(item.id) == []
+    assert small_store.list_generations(item.id) == []
+    assert _derived_files(settings) == []
+    assert not temp_root.exists()
+    assert fake_drive.streams[0].was_closed is True
+
+
+def test_video_proxy_timeout_is_classified_as_invalid_media(
+    tall_video_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_run = subprocess.run
+    calls = {"count": 0}
+
+    def wrapped(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("app.worker.media.subprocess.run", wrapped)
+    dst = tmp_path / "timeout-proxy.mp4"
+    with pytest.raises(MediaProcessingTimeoutError):
+        make_video_proxy(tall_video_path, dst, max_height=720)
+    assert not dst.exists()

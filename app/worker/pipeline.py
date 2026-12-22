@@ -18,6 +18,7 @@ with the queue job retryable.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import shutil
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Protocol, runtime_checkable
 
 from PIL import Image
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -51,11 +52,13 @@ from app.worker.analyzer import (
     validate_embedding,
     validate_face_detections,
 )
-from app.worker.artifacts import ArtifactStore
+from app.worker.artifacts import ArtifactStore, ArtifactTooLargeError
 from app.worker.media import (
     InvalidMediaError,
     MediaProcessingError,
+    MediaProcessingTimeoutError,
     MediaProbe,
+    MediaTooLargeError,
     UnsupportedMediaError,
     _to_rgb_display,
     extract_video_frames,
@@ -76,10 +79,13 @@ __all__ = [
     "FaceObservationPayload",
     "InvalidMediaError",
     "MediaProcessingError",
+    "MediaProcessingTimeoutError",
+    "MediaTooLargeError",
     "ProcessedArtifact",
     "ProcessedPayload",
     "ProcessedResult",
     "ProcessingContext",
+    "StreamingArtifactSink",
     "UnsupportedMediaError",
     "format_processing_error",
     "process_file",
@@ -106,12 +112,44 @@ class ArtifactSink(Protocol):
     ) -> str: ...
 
 
+@runtime_checkable
+class StreamingArtifactSink(Protocol):
+    """Optional extension for streaming large derived artifacts (video proxy).
+
+    Sinks that implement this avoid loading the whole artifact into memory;
+    ``process_file`` prefers it over the in-memory ``save_artifact`` path.
+    """
+
+    def save_artifact_path(
+        self,
+        kind: str,
+        filename: str,
+        source_path: Path,
+        *,
+        frame_time_s: float | None = None,
+    ) -> str: ...
+
+
 class ArtifactStoreSink:
     """Adapt :class:`ArtifactStore` to the derived artifact sink protocol."""
 
-    def __init__(self, store: ArtifactStore, item_id: uuid.UUID | str) -> None:
+    def __init__(
+        self,
+        store: ArtifactStore,
+        item_id: uuid.UUID | str,
+        *,
+        generation: str | None = None,
+    ) -> None:
         self.store = store
         self.item_id = item_id
+        self.generation = generation
+
+    @staticmethod
+    def _suffix(filename: str) -> str:
+        suffix = Path(str(filename)).suffix
+        if not suffix:
+            raise ValueError(f"artifact filename is missing an extension: {filename!r}")
+        return suffix
 
     def save_artifact(
         self,
@@ -121,16 +159,33 @@ class ArtifactStoreSink:
         *,
         frame_time_s: float | None = None,
     ) -> str:
-        suffix = Path(str(filename)).suffix
-        if not suffix:
-            raise ValueError(f"artifact filename is missing an extension: {filename!r}")
         record = self.store.save_bytes(
             self.item_id,
             kind,
             content,
-            suffix=suffix,
+            suffix=self._suffix(filename),
             frame_time_s=frame_time_s,
+            generation=self.generation,
         )
+        return record.relpath
+
+    def save_artifact_path(
+        self,
+        kind: str,
+        filename: str,
+        source_path: Path,
+        *,
+        frame_time_s: float | None = None,
+    ) -> str:
+        with open(source_path, "rb") as handle:
+            record = self.store.save_stream(
+                self.item_id,
+                kind,
+                handle,
+                suffix=self._suffix(filename),
+                frame_time_s=frame_time_s,
+                generation=self.generation,
+            )
         return record.relpath
 
 
@@ -209,11 +264,12 @@ class ProcessingContext:
 class _PendingArtifact:
     kind: str
     filename: str
-    content: bytes
+    content: bytes | None
     width: int | None
     height: int | None
     duration_s: float | None = None
     frame_time_s: float | None = None
+    path: Path | None = None
 
 
 def format_processing_error(exc: BaseException) -> str:
@@ -351,12 +407,38 @@ def _push_artifacts(
 ) -> list[ProcessedArtifact]:
     saved: list[ProcessedArtifact] = []
     for item in pending:
-        path = sink.save_artifact(
-            item.kind,
-            item.filename,
-            item.content,
-            frame_time_s=item.frame_time_s,
-        )
+        try:
+            if item.path is not None and callable(
+                getattr(sink, "save_artifact_path", None)
+            ):
+                path = sink.save_artifact_path(  # type: ignore[attr-defined]
+                    item.kind,
+                    item.filename,
+                    item.path,
+                    frame_time_s=item.frame_time_s,
+                )
+            elif item.content is not None:
+                path = sink.save_artifact(
+                    item.kind,
+                    item.filename,
+                    item.content,
+                    frame_time_s=item.frame_time_s,
+                )
+            elif item.path is not None:
+                # Fallback for sinks without streaming support (tests/burst
+                # adapters should prefer save_artifact_path for large files).
+                path = sink.save_artifact(
+                    item.kind,
+                    item.filename,
+                    item.path.read_bytes(),
+                    frame_time_s=item.frame_time_s,
+                )
+            else:
+                raise ValueError(f"pending artifact {item.kind!r} has no content")
+        except ArtifactTooLargeError as exc:
+            raise MediaTooLargeError(
+                f"{item.kind} artifact exceeds size limit: {exc}"
+            ) from exc
         if not isinstance(path, (str, Path)):
             raise TypeError("artifact sink must return a path or URL string")
         saved.append(
@@ -464,6 +546,11 @@ def _process_video_file(
     proxy = make_video_proxy(
         original_path, proxy_path, max_height=settings.proxy_max_height
     )
+    if proxy.size_bytes > settings.artifact_max_bytes:
+        raise MediaTooLargeError(
+            f"video proxy size {proxy.size_bytes} exceeds "
+            f"artifact_max_bytes {settings.artifact_max_bytes}"
+        )
     count = settings.video_frame_count if frame_count is None else frame_count
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         raise ValueError("video frame count must be a positive integer")
@@ -528,12 +615,12 @@ def _process_video_file(
     poster_bytes = make_thumbnail(frames[0][1], settings.thumbnail_max_px)
     with Image.open(io.BytesIO(poster_bytes)) as poster_img:
         poster_width, poster_height = poster_img.size
-    proxy_bytes = proxy_path.read_bytes()
     pending = [
         _PendingArtifact(
             kind="video_proxy",
             filename="proxy.mp4",
-            content=proxy_bytes,
+            content=None,
+            path=proxy_path,
             width=proxy.width,
             height=proxy.height,
             duration_s=proxy.duration_s,
@@ -660,6 +747,111 @@ def _clear_derived_item(item: DriveItem) -> None:
     item.last_error = None
 
 
+def _advisory_key(*parts: Any) -> int:
+    raw = ":".join(str(part) for part in parts).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
+
+
+def _is_postgres(db: Session) -> bool:
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return False
+    return getattr(getattr(bind, "dialect", None), "name", None) == "postgresql"
+
+
+def _acquire_generation_lock(db: Session, key: int) -> Any:
+    if not _is_postgres(db):
+        return None
+    engine = db.get_bind()
+    conn = engine.connect()
+    try:
+        conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": key})
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _release_advisory_conn(conn: Any, key: int) -> None:
+    if conn is None or conn is True:
+        return
+    try:
+        conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+        conn.commit()
+    except Exception:
+        logger.warning("failed to release advisory lock %s", key)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _try_generation_lock(db: Session, key: int) -> Any:
+    if not _is_postgres(db):
+        return True
+    engine = db.get_bind()
+    conn = engine.connect()
+    try:
+        acquired = conn.execute(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
+        ).scalar()
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    if not acquired:
+        conn.close()
+        return None
+    return conn
+
+
+def _cleanup_stale_artifacts(
+    db: Session,
+    artifacts: ArtifactStore,
+    item_id: uuid.UUID,
+    *,
+    keep_generation: str | None,
+) -> None:
+    """Delete old/orphan generations not locked by another active job."""
+    for generation in artifacts.list_generations(item_id):
+        if keep_generation is not None and generation == keep_generation:
+            continue
+        key = _advisory_key("artifact-generation", item_id, generation)
+        lock_conn = _try_generation_lock(db, key)
+        if lock_conn is None:
+            continue
+        try:
+            artifacts.delete_item(item_id, generation=generation)
+        except Exception:
+            logger.exception(
+                "failed to delete stale artifact generation %s for %s",
+                generation,
+                item_id,
+            )
+        finally:
+            _release_advisory_conn(lock_conn, key)
+    try:
+        artifacts.delete_legacy(item_id)
+    except Exception:
+        logger.exception("failed to delete legacy artifacts for %s", item_id)
+
+
+def _path_generation(path: str | None, item_id: uuid.UUID) -> str | None:
+    if not path:
+        return None
+    parts = [part for part in str(path).replace("\\", "/").split("/") if part]
+    if len(parts) >= 4 and parts[0] == str(item_id):
+        return parts[1]
+    return None
+
+
 def _cleanup_failure(
     db: Session,
     artifacts: ArtifactStore,
@@ -667,6 +859,8 @@ def _cleanup_failure(
     exc: BaseException,
     *,
     permanent: bool,
+    generation: str,
+    expected_revision: str | None,
 ) -> None:
     message = format_processing_error(exc)
     try:
@@ -674,24 +868,68 @@ def _cleanup_failure(
     except Exception:
         logger.exception("failed to roll back session after processing error")
     try:
-        artifacts.delete_item(item_id)
-    except Exception:
-        logger.exception("failed to delete derived artifacts for %s", item_id)
-    try:
-        _purge_derived_rows(db, item_id)
-        item = db.get(DriveItem, item_id)
-        if item is not None:
-            _clear_derived_item(item)
-            item.status = (
-                DriveItemStatus.failed.value
-                if permanent
-                else DriveItemStatus.indexing.value
+        item = db.scalar(
+            select(DriveItem)
+            .where(DriveItem.id == item_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if item is None:
+            db.rollback()
+            try:
+                artifacts.delete_item(item_id, generation=generation)
+            except Exception:
+                logger.exception(
+                    "failed to delete partial artifact generation for %s", item_id
+                )
+            return
+        current_paths = db.scalars(
+            select(MediaArtifact.path).where(MediaArtifact.item_id == item_id)
+        ).all()
+        other_generation_rows = any(
+            _path_generation(path, item_id) != generation
+            for path in current_paths
+        )
+        state_changed = (
+            item.status
+            in {
+                DriveItemStatus.deleted.value,
+                DriveItemStatus.trashed.value,
+            }
+            or (
+                expected_revision is not None
+                and item.revision is not None
+                and item.revision != expected_revision
             )
-            item.last_error = message
+        )
+        if state_changed or other_generation_rows:
+            # The item was deleted/trashed, a newer revision landed, or
+            # another concurrent job committed derived rows after our purge.
+            # Preserve that newer state and only remove our own generation.
+            db.rollback()
+            try:
+                artifacts.delete_item(item_id, generation=generation)
+            except Exception:
+                logger.exception(
+                    "failed to delete partial artifact generation for %s", item_id
+                )
+            return
+        _purge_derived_rows(db, item_id)
+        _clear_derived_item(item)
+        item.status = (
+            DriveItemStatus.failed.value
+            if permanent
+            else DriveItemStatus.indexing.value
+        )
+        item.last_error = message
         db.commit()
     except Exception:
         db.rollback()
         logger.exception("failed to persist cleanup state for %s", item_id)
+    try:
+        artifacts.delete_item(item_id, generation=generation)
+    except Exception:
+        logger.exception("failed to delete partial artifact generation for %s", item_id)
 
 
 def process_media(
@@ -700,9 +938,10 @@ def process_media(
     """Load an item, process its Drive stream and persist derived data.
 
     Returns ``None`` when the item was deleted/trashed or the job revision was
-    superseded. Invalid/unsupported media marks the item ``failed`` with
-    ``last_error`` and re-raises :class:`InvalidMediaError`; transient failures
-    clean up and re-raise while leaving the item ``indexing`` for retry.
+    superseded. Invalid/unsupported media (including oversized deterministic
+    derived output) marks the item ``failed`` with ``last_error`` and re-raises
+    :class:`InvalidMediaError`; transient failures clean up and re-raise while
+    leaving the item ``indexing`` for retry.
     """
     db = getattr(ctx, "db", None)
     if db is None:
@@ -729,12 +968,20 @@ def process_media(
     if not isinstance(file_id, str) or not file_id:
         raise ValueError("index_media job payload is missing drive_file_id")
     job_revision = payload.get("revision")
-    job_drive_id = payload.get("drive_id")
 
-    item = db.scalar(select(DriveItem).where(DriveItem.drive_file_id == file_id))
-    if item is None:
+    initial = db.scalar(select(DriveItem).where(DriveItem.drive_file_id == file_id))
+    if initial is None:
         return None
-    item_id = item.id
+    item_id = initial.id
+    item = db.scalar(
+        select(DriveItem)
+        .where(DriveItem.id == item_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if item is None:
+        db.rollback()
+        return None
     if item.status in {
         DriveItemStatus.deleted.value,
         DriveItemStatus.trashed.value,
@@ -742,15 +989,13 @@ def process_media(
         # Deleted/trashed items are skipped (no Drive download), but any
         # leftover derived rows/files are cleaned up idempotently.
         try:
-            artifacts.delete_item(item_id)
             _purge_derived_rows(db, item_id)
-            item = db.get(DriveItem, item_id)
-            if item is not None:
-                _clear_derived_item(item)
+            _clear_derived_item(item)
             db.commit()
         except Exception:
             db.rollback()
             raise
+        _cleanup_stale_artifacts(db, artifacts, item_id, keep_generation=None)
         return None
     expected_revision = item.revision
     if (
@@ -758,6 +1003,7 @@ def process_media(
         and expected_revision is not None
         and str(job_revision) != str(expected_revision)
     ):
+        db.rollback()
         return None
     info = DriveItemInfo(
         file_id=item.drive_file_id,
@@ -773,20 +1019,27 @@ def process_media(
         trashed=False,
     )
 
+    generation = uuid.uuid4().hex
     try:
-        artifacts.delete_item(item_id)
         _purge_derived_rows(db, item_id)
-        item = db.get(DriveItem, item_id)
-        if item is None:
-            db.rollback()
-            return None
         _clear_derived_item(item)
         item.status = DriveItemStatus.indexing.value
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
+    generation_key = _advisory_key("artifact-generation", item_id, generation)
+    generation_lock = _acquire_generation_lock(db, generation_key)
+    try:
+        _cleanup_stale_artifacts(
+            db, artifacts, item_id, keep_generation=generation
+        )
         stream = source.download(file_id)
         try:
-            sink = ArtifactStoreSink(artifacts, item_id)
+            sink = ArtifactStoreSink(
+                artifacts, item_id, generation=generation
+            )
             processed = process_file(
                 info,
                 stream,
@@ -814,7 +1067,7 @@ def process_media(
             DriveItemStatus.trashed.value,
         }:
             db.rollback()
-            artifacts.delete_item(item_id)
+            artifacts.delete_item(item_id, generation=generation)
             return None
         if (
             expected_revision is not None
@@ -822,9 +1075,10 @@ def process_media(
             and fresh.revision != expected_revision
         ):
             db.rollback()
-            artifacts.delete_item(item_id)
+            artifacts.delete_item(item_id, generation=generation)
             return None
 
+        _purge_derived_rows(db, item_id)
         for artifact in processed.artifacts:
             db.add(
                 MediaArtifact(
@@ -870,6 +1124,9 @@ def process_media(
         fresh.indexed_at = utcnow()
         fresh.last_error = None
         db.commit()
+        _cleanup_stale_artifacts(
+            db, artifacts, item_id, keep_generation=generation
+        )
         return ProcessedResult(
             item_id=item_id,
             artifacts=list(processed.artifacts),
@@ -879,11 +1136,25 @@ def process_media(
         )
     except InvalidMediaError as exc:
         _cleanup_failure(
-            db, artifacts, item_id, exc, permanent=True
+            db,
+            artifacts,
+            item_id,
+            exc,
+            permanent=True,
+            generation=generation,
+            expected_revision=expected_revision,
         )
         raise
     except Exception as exc:
         _cleanup_failure(
-            db, artifacts, item_id, exc, permanent=False
+            db,
+            artifacts,
+            item_id,
+            exc,
+            permanent=False,
+            generation=generation,
+            expected_revision=expected_revision,
         )
         raise
+    finally:
+        _release_advisory_conn(generation_lock, generation_key)

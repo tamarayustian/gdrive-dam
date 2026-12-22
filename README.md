@@ -95,9 +95,12 @@ Apply migrations to the dev database:
   retained terminal failures. `enqueue` participates in the caller's
   transaction; `claim`/`complete`/`fail` commit their own transaction.
 - `artifacts.ArtifactStore(root)` — derived-only atomic artifact store
-  (`<item_id>/<kind>/...`) with path traversal guards, allowed kind/suffix
-  validation, size limits, `open`/`read_bytes`/`exists`/`list_item`/`kinds`
-  and `delete_item` cleanup.
+  (`<item_id>/<kind>/...` legacy layout or generation-scoped
+  `<item_id>/<generation>/<kind>/...` for concurrent jobs) with path traversal
+  guards, allowed kind/suffix validation, size limits,
+  `open`/`read_bytes`/`exists`/`list_item`/`kinds`, generation-scoped
+  `delete_item`, `save_stream` (chunked, bounded-memory derived writes for large
+  video proxies) and cleanup helpers.
 - `analyzer.MediaAnalyzer` — `embed_image`/`embed_text` (512-d normalized),
   `caption`, `detect_faces`; deterministic `FakeAnalyzer` for tests and
   lazy/fail-closed `LocalModelAnalyzer(settings)`. `analyzer.ArtifactUpload`/
@@ -112,15 +115,27 @@ Apply migrations to the dev database:
   burst-reusable processing contract: streams the original into a per-job temp
   directory (always removed in `finally`), derives metadata/thumbnail/poster/
   proxy/embeddings/captions/faces, and sends only derived artifacts to the
-  sink. `pipeline.process_media(job, ctx)` is the local persistence wrapper:
-  skips deleted/superseded items, purges prior derived rows and calls
-  `ArtifactStore.delete_item` on reprocess/deletion, marks invalid/unsupported
-  media `failed` with `last_error`, and cleans partial state on transient
-  failures so the queue job remains retryable. Original Drive bytes are never
-  persisted in the database, artifact store, derived root or backups.
+  sink. Video proxies are streamed from the job temp file via the optional
+  `save_artifact_path` sink method (bounded memory, chunked
+  `ArtifactStore.save_stream`, `-maxrate` cap); oversized proxies and
+  deterministic transcode/frame timeouts raise `MediaTooLargeError`/
+  `MediaProcessingTimeoutError` (`InvalidMediaError` subclasses). The sink
+  interface receives derived bytes only; originals never reach it.
+  `pipeline.process_media(job, ctx)` is the local persistence wrapper: skips
+  deleted/superseded items, purges prior derived rows and cleans old
+  generation-scoped artifacts via `ArtifactStore.delete_item` on
+  reprocess/deletion, guards final publish and failure cleanup with an item row
+  lock so deleted/trashed or newer-revision state is never resurrected or
+  overwritten, marks invalid/unsupported/oversized media `failed` with
+  `last_error`, and cleans partial state on transient failures so the queue job
+  remains retryable. Original Drive bytes are never persisted in the database,
+  artifact store, derived root or backups.
 - `local_worker.LocalWorker(db, source, analyzer, artifacts, settings=...)` —
-  claims `index_media` jobs with `JobQueue`, runs `process_media`, completes or
-  fails the job with retry/permanent classification (`run_once`), and provides
-  `run_forever` with graceful `SIGTERM`/`SIGINT`/`stop()` handling.
+  resolves source/analyzer/artifact dependencies before claiming a job (so
+  setup/configuration errors do not orphan a running job), then claims
+  `index_media` jobs with `JobQueue`, runs `process_media`, completes or fails
+  the job with retry/permanent classification (`run_once`), and provides
+  `run_forever` with graceful `SIGTERM`/`SIGINT`/`stop()` handling (including
+  an injected `stop_event`).
 
 The local `docker-compose.yml` credentials are for development/testing only.
