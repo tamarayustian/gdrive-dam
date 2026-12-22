@@ -308,6 +308,46 @@ def _derived_counts(db_session, item_id) -> dict[str, int]:
     }
 
 
+def _db_jobs(db_session) -> list[Job]:
+    db_session.expire_all()
+    return list(
+        db_session.scalars(select(Job).order_by(Job.created_at, Job.id)).all()
+    )
+
+
+def _seed_job(
+    db_session,
+    dedupe_key: str,
+    *,
+    status: str = "succeeded",
+    payload: dict[str, Any] | None = None,
+) -> Job:
+    job = Job(
+        type="index_media",
+        payload_json=payload or {},
+        dedupe_key=dedupe_key,
+        status=status,
+        max_attempts=3,
+    )
+    db_session.add(job)
+    db_session.commit()
+    return job
+
+
+class FailingQueue:
+    """Wraps DatabaseJobQueue to inject one enqueue failure for rollback tests."""
+
+    def __init__(self, inner: DatabaseJobQueue) -> None:
+        self.inner = inner
+        self.fail_next = False
+
+    def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("queue unavailable")
+        return self.inner.enqueue(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # full_scan
 # ---------------------------------------------------------------------------
@@ -781,6 +821,309 @@ def test_delta_queue_failure_rolls_back_derived_cleanup(
         "artifacts": 1,
     }
     assert len(queue.jobs) == 1
+
+
+@pytest.mark.parametrize("terminal_status", ["succeeded", "failed"])
+def test_same_revision_restore_requeues_terminal_job(
+    db_session,
+    fake_source: FakeDriveSource,
+    terminal_status: str,
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None and base_job.status == "queued"
+    base_job.status = terminal_status
+    if terminal_status == "succeeded":
+        _seed_derived(db_session, item)
+    else:
+        item.status = "failed"
+        item.last_error = "prior failure"
+        db_session.commit()
+
+    fake_source.delete("drive-main", "f1")
+    deleted = service.sync_delta("drive-main")
+    assert deleted.enqueued == 0
+    item = _items(db_session)["f1"]
+    assert item.status == "deleted"
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+
+    # Same revision reappears: terminal job is not enough, requeue a
+    # deterministic reprocess job and move the item to indexing.
+    fake_source.upload(jpg("f1", rev="1"))
+    restored = service.sync_delta("drive-main")
+    assert restored.enqueued == 1
+    item = _items(db_session)["f1"]
+    assert item.status == "indexing"
+    assert item.last_error is None
+
+    current_jobs = _db_jobs(db_session)
+    by_key = {job.dedupe_key: job for job in current_jobs}
+    assert set(by_key) == {
+        "index_media:f1:1",
+        "index_media:f1:1:reprocess:1",
+    }
+    assert by_key["index_media:f1:1"].status == terminal_status
+    new_job = by_key["index_media:f1:1:reprocess:1"]
+    assert new_job.status == "queued"
+    assert new_job.type == "index_media"
+    assert new_job.payload_json == {
+        "drive_file_id": "f1",
+        "drive_id": "drive-main",
+        "revision": "1",
+    }
+    assert new_job.max_attempts == 3
+
+    # The indexing item now has a live queued job; rerun does not duplicate.
+    rerun = service.full_scan("drive-main")
+    assert rerun.enqueued == 0
+    assert len(_db_jobs(db_session)) == 2
+    assert _items(db_session)["f1"].status == "indexing"
+
+
+def test_trash_untrash_same_revision_requeues_and_purges_derived(
+    db_session, fake_source: FakeDriveSource
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "succeeded"
+    _seed_derived(db_session, item)
+
+    # Trash via delta change feed.
+    fake_source.upload(trashed(jpg("f1", rev="1")))
+    trashed_stats = service.sync_delta("drive-main")
+    assert trashed_stats.enqueued == 0
+    item = _items(db_session)["f1"]
+    assert item.status == "deleted"
+    assert item.visual_embedding is None
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+
+    # Untrash same revision.
+    fake_source.upload(jpg("f1", rev="1"))
+    restored = service.sync_delta("drive-main")
+    assert restored.enqueued == 1
+    item = _items(db_session)["f1"]
+    assert item.status == "indexing"
+    assert item.visual_embedding is None
+    keys = {job.dedupe_key for job in _db_jobs(db_session)}
+    assert keys == {
+        "index_media:f1:1",
+        "index_media:f1:1:reprocess:1",
+    }
+    new_job = next(
+        job for job in _db_jobs(db_session)
+        if job.dedupe_key == "index_media:f1:1:reprocess:1"
+    )
+    assert new_job.status == "queued"
+
+
+@pytest.mark.parametrize("terminal_status", ["succeeded", "failed"])
+def test_changed_revision_with_existing_terminal_target_job_requeues(
+    db_session, fake_source: FakeDriveSource, terminal_status: str
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "succeeded"
+    _seed_derived(db_session, item)
+    _seed_job(
+        db_session,
+        "index_media:f1:2",
+        status=terminal_status,
+        payload={"drive_file_id": "f1", "drive_id": "drive-main", "revision": "2"},
+    )
+
+    fake_source.add(jpg("f1", rev="2"))
+    stats = service.full_scan("drive-main")
+    assert stats.scanned == 1
+    assert stats.enqueued == 1
+    item = _items(db_session)["f1"]
+    assert item.revision == "2"
+    assert item.status == "indexing"
+    assert item.visual_embedding is None
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+    by_key = {job.dedupe_key: job for job in _db_jobs(db_session)}
+    assert by_key["index_media:f1:2"].status == terminal_status
+    new_job = by_key["index_media:f1:2:reprocess:1"]
+    assert new_job.status == "queued"
+    assert new_job.payload_json == {
+        "drive_file_id": "f1",
+        "drive_id": "drive-main",
+        "revision": "2",
+    }
+
+
+@pytest.mark.parametrize("active_status", ["queued", "running"])
+def test_changed_revision_with_active_target_job_reuses_it(
+    db_session, fake_source: FakeDriveSource, active_status: str
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "succeeded"
+    _seed_derived(db_session, item)
+    _seed_job(
+        db_session,
+        "index_media:f1:2",
+        status=active_status,
+        payload={"drive_file_id": "f1", "drive_id": "drive-main", "revision": "2"},
+    )
+
+    fake_source.add(jpg("f1", rev="2"))
+    stats = service.full_scan("drive-main")
+    assert stats.enqueued == 0
+    item = _items(db_session)["f1"]
+    assert item.revision == "2"
+    assert item.status == "indexing"
+    assert item.visual_embedding is None
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+    by_key = {job.dedupe_key: job for job in _db_jobs(db_session)}
+    assert set(by_key) == {"index_media:f1:1", "index_media:f1:2"}
+    assert by_key["index_media:f1:2"].status == active_status
+
+    # Re-scan sees an indexing item with a live active job: no duplicate.
+    again = service.full_scan("drive-main")
+    assert again.enqueued == 0
+    assert len(_db_jobs(db_session)) == 2
+    assert _items(db_session)["f1"].status == "indexing"
+
+
+def test_same_revision_indexing_with_failed_job_requeues(
+    db_session, fake_source: FakeDriveSource
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    item.status = "indexing"
+    item.last_error = "old error"
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "failed"
+    db_session.commit()
+
+    stats = service.full_scan("drive-main")
+    assert stats.enqueued == 1
+    item = _items(db_session)["f1"]
+    assert item.status == "indexing"
+    assert item.last_error is None
+    by_key = {job.dedupe_key: job for job in _db_jobs(db_session)}
+    assert set(by_key) == {
+        "index_media:f1:1",
+        "index_media:f1:1:reprocess:1",
+    }
+    assert by_key["index_media:f1:1"].status == "failed"
+    assert by_key["index_media:f1:1:reprocess:1"].status == "queued"
+
+
+def test_same_revision_failed_item_stays_failed_without_duplicate_job(
+    db_session, fake_source: FakeDriveSource
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    jobs = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, jobs)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    item.status = "failed"
+    item.last_error = "unsupported media"
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "failed"
+    db_session.commit()
+
+    stats = service.full_scan("drive-main")
+    assert stats.enqueued == 0
+    item = _items(db_session)["f1"]
+    assert item.status == "failed"
+    assert item.last_error == "unsupported media"
+    assert len(_db_jobs(db_session)) == 1
+
+
+def test_restore_requeue_queue_failure_rolls_back(
+    db_session, fake_source: FakeDriveSource
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    base_queue = DatabaseJobQueue(db_session)
+    service = SyncService(db_session, fake_source, base_queue)
+    service.full_scan("drive-main")
+    item = _items(db_session)["f1"]
+    base_job = db_session.scalar(
+        select(Job).where(Job.dedupe_key == "index_media:f1:1")
+    )
+    assert base_job is not None
+    base_job.status = "succeeded"
+    _seed_derived(db_session, item)
+
+    fake_source.delete("drive-main", "f1")
+    service.sync_delta("drive-main")
+    token_after_delete = _get_state(db_session).page_token
+    assert _items(db_session)["f1"].status == "deleted"
+
+    failing_queue = FailingQueue(base_queue)
+    failing_queue.fail_next = True
+    failing_service = SyncService(db_session, fake_source, failing_queue)
+    fake_source.upload(jpg("f1", rev="1"))
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        failing_service.sync_delta("drive-main")
+
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == token_after_delete
+    item = _items(db_session)["f1"]
+    assert item.status == "deleted"
+    assert _derived_counts(db_session, item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+    assert [job.dedupe_key for job in _db_jobs(db_session)] == [
+        "index_media:f1:1"
+    ]
 
 
 # ---------------------------------------------------------------------------

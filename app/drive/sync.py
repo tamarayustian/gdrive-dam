@@ -14,6 +14,13 @@ deletion/trash, stale derived ``auto_annotations``, ``face_observations`` and
 ``media_artifacts`` rows plus item embeddings/versions are removed immediately
 so no stale derived content remains searchable. Task 5 recreates derived data
 on reprocess; the artifact store owns any on-disk derived files.
+
+Indexing jobs use ``index_media:{file_id}:{revision}`` dedupe keys. When a
+deleted item is restored/reprocessed at the same revision, or a target
+revision job already exists in a terminal state, a deterministic
+``index_media:{file_id}:{revision}:reprocess:{n}`` job is enqueued instead of
+suppressing enqueue and leaving the item stuck in ``indexing``. Existing
+queued/running jobs for the target revision are reused.
 """
 
 from __future__ import annotations
@@ -53,6 +60,10 @@ logger = logging.getLogger(__name__)
 INDEX_JOB_TYPE = "index_media"
 INDEX_JOB_MAX_ATTEMPTS = 3
 MEDIA_MIME_PREFIXES = ("image/", "video/")
+ACTIVE_JOB_STATUSES = frozenset(
+    {JobStatus.queued.value, JobStatus.running.value}
+)
+REPROCESS_KEY_INFIX = ":reprocess:"
 
 # Values used in jobs.payload_json for index_media.
 PAYLOAD_KEYS = ("drive_file_id", "drive_id", "revision")
@@ -221,14 +232,6 @@ class SyncService:
         ctx.items[file_id] = item
         return item
 
-    def _job_exists(self, ctx: _SyncContext, dedupe_key: str) -> bool:
-        if dedupe_key in ctx.pending_keys:
-            return True
-        return (
-            self.db.scalar(select(Job.id).where(Job.dedupe_key == dedupe_key))
-            is not None
-        )
-
     def _set_pending(
         self,
         ctx: _SyncContext,
@@ -268,6 +271,68 @@ class SyncService:
             self._mark_item_deleted(item)
         self._cancel_pending(ctx, file_id)
 
+    def _request_index_job(
+        self,
+        ctx: _SyncContext,
+        file_id: str,
+        item: DriveItem,
+        payload: dict[str, Any],
+        base_key: str,
+        *,
+        only_if_existing: bool = False,
+    ) -> None:
+        """Ensure item has a pending or live job without duplicating active work.
+
+        First processing uses ``base_key``. If only terminal jobs exist for the
+        same revision (e.g. restore after deletion/trash, failed job requeue, or
+        changed revision whose target job already ran), a deterministic
+        ``:reprocess:N`` key is enqueued so the item can never remain
+        ``status='indexing'`` without a queued/live job. If an active
+        (queued/running) job already exists for the target, it is reused.
+        """
+        prefix = f"{base_key}{REPROCESS_KEY_INFIX}"
+        pending = ctx.pending.get(file_id)
+        if pending is not None:
+            pending_key = pending[1]
+            if pending_key == base_key or pending_key.startswith(prefix):
+                item.status = DriveItemStatus.indexing.value
+                return
+
+        base_job = self.db.scalar(
+            select(Job).where(Job.dedupe_key == base_key)
+        )
+        reprocess_jobs = self.db.scalars(
+            select(Job).where(
+                Job.dedupe_key.startswith(prefix, autoescape=True)
+            )
+        ).all()
+        existing_jobs = ([base_job] if base_job is not None else []) + list(
+            reprocess_jobs
+        )
+        if not existing_jobs and only_if_existing:
+            return
+        if any(job.status in ACTIVE_JOB_STATUSES for job in existing_jobs):
+            item.status = DriveItemStatus.indexing.value
+            item.last_error = None
+            return
+
+        if base_job is None:
+            next_key = base_key
+        else:
+            attempts: list[int] = []
+            for job in reprocess_jobs:
+                if job.dedupe_key is None or not job.dedupe_key.startswith(prefix):
+                    continue
+                suffix = job.dedupe_key[len(prefix) :]
+                if suffix.isdigit():
+                    attempts.append(int(suffix))
+            next_n = max(attempts, default=0) + 1
+            next_key = f"{prefix}{next_n}"
+
+        self._set_pending(ctx, file_id, payload, next_key)
+        item.status = DriveItemStatus.indexing.value
+        item.last_error = None
+
     def _process_media(
         self,
         ctx: _SyncContext,
@@ -289,7 +354,6 @@ class SyncService:
             "revision": revision,
         }
         item = self._get_item(ctx, file_id)
-        need_enqueue = False
 
         if item is None:
             item = DriveItem(
@@ -308,43 +372,49 @@ class SyncService:
             )
             self.db.add(item)
             ctx.items[file_id] = item
-            need_enqueue = True
+            self._request_index_job(ctx, file_id, item, payload, dedupe_key)
+            return
+
+        old_status = item.status
+        old_revision = item.revision
+        item.drive_id = drive_id
+        item.name = info.name or item.name or file_id
+        item.mime = mime
+        item.size_bytes = info.size
+        item.created_time = _coerce_datetime(info.created_time)
+        item.modified_time = _coerce_datetime(info.modified_time)
+        item.revision = revision
+        item.md5 = info.md5
+        item.parent_path = info.parent_path
+        item.media_type = media_type
+
+        if old_status == DriveItemStatus.deleted.value:
+            # File reappeared (possibly same revision after trash/untrash):
+            # prior derived rows were purged, so requeue or reuse an active job.
+            self._purge_derived(item)
+            self._cancel_pending(ctx, file_id)
+            self._request_index_job(ctx, file_id, item, payload, dedupe_key)
+        elif old_revision == revision:
+            # Same revision: refresh metadata only. Ready/failed/active rows
+            # are not re-enqueued; an indexing row with an existing terminal
+            # job (e.g. prior failed attempt) is requeued, while an active job
+            # is reused.
+            if old_status == DriveItemStatus.indexing.value:
+                self._request_index_job(
+                    ctx,
+                    file_id,
+                    item,
+                    payload,
+                    dedupe_key,
+                    only_if_existing=True,
+                )
         else:
-            old_status = item.status
-            old_revision = item.revision
-            item.drive_id = drive_id
-            item.name = info.name or item.name or file_id
-            item.mime = mime
-            item.size_bytes = info.size
-            item.created_time = _coerce_datetime(info.created_time)
-            item.modified_time = _coerce_datetime(info.modified_time)
-            item.revision = revision
-            item.md5 = info.md5
-            item.parent_path = info.parent_path
-            item.media_type = media_type
-
-            if old_status == DriveItemStatus.deleted.value:
-                # File reappeared after deletion; prior derived rows were purged.
-                item.status = DriveItemStatus.indexing.value
-                item.last_error = None
-                need_enqueue = True
-            elif old_revision == revision:
-                # Same revision already known (indexed, queued, failed, ...):
-                # refresh metadata only, never duplicate a job.
-                need_enqueue = False
-            else:
-                # New revision: remove stale derived rows/embedding immediately
-                # so old content is never searchable; Task 5 recreates them.
-                self._purge_derived(item)
-                item.status = DriveItemStatus.indexing.value
-                need_enqueue = True
-
-        if need_enqueue:
-            if self._job_exists(ctx, dedupe_key):
-                need_enqueue = False
-            else:
-                self._set_pending(ctx, file_id, payload, dedupe_key)
-                item.status = DriveItemStatus.indexing.value
+            # New revision: remove stale derived rows/embedding immediately
+            # so old content is never searchable; Task 5 recreates them. A live
+            # job for the new revision is reused, terminal jobs are requeued.
+            self._purge_derived(item)
+            self._cancel_pending(ctx, file_id)
+            self._request_index_job(ctx, file_id, item, payload, dedupe_key)
 
     def _soft_delete_missing(
         self, ctx: _SyncContext, drive_id: str, seen_file_ids: set[str]
