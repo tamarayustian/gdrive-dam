@@ -31,6 +31,29 @@ DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:55432/google_drive
 curl http://localhost:8000/healthz
 ```
 
+## Frontend
+
+The React 19 + Vite + TypeScript SPA lives in `frontend/`. It uses the
+authenticated FastAPI session cookie and sends the CSRF token from
+`/api/auth/me` as `X-CSRF-Token` on mutations.
+
+```bash
+cd frontend
+npm install
+npm test -- --run          # Vitest + React Testing Library
+npm run typecheck          # tsc --noEmit
+npm run dev                # Vite dev server, proxies /api, /auth, /healthz to :8000
+npm run build              # builds to app/static/dist (gitignored)
+```
+
+Run the backend on port `8000` alongside `npm run dev`. For production,
+`npm run build` emits `app/static/dist/`; FastAPI serves `/assets/*` from that
+directory and serves `index.html` for `/`, `/login`, `/admin/users`, and
+`/s/{token}` without shadowing `/api/*`, `/auth/*`, `/healthz`, or docs. If the
+build is missing, those SPA routes return a JSON `404` (`frontend_not_built`)
+rather than crashing the server. Built assets are not committed; run
+`npm run build` as part of deployment.
+
 ## Schema and migrations
 
 Alembic migrations in `app/alembic/versions/` are the source of truth. The

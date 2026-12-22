@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -56,3 +58,74 @@ def healthz(db: Session = Depends(get_session)) -> dict[str, str]:
             status_code=503, detail="database unavailable"
         ) from exc
     return {"status": "ok", "database": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Built React SPA (frontend build output: app/static/dist)
+# ---------------------------------------------------------------------------
+
+STATIC_DIST_DIR = Path(__file__).resolve().parent / "static" / "dist"
+
+
+def static_dist_dir() -> Path:
+    """Return the frontend build directory (overridable in tests)."""
+    return STATIC_DIST_DIR
+
+
+def _frontend_index_response() -> Response:
+    index_path = static_dist_dir() / "index.html"
+    if not index_path.is_file():
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": {
+                    "code": "frontend_not_built",
+                    "message": (
+                        "Frontend build not found. Run `npm run build` in frontend/."
+                    ),
+                }
+            },
+        )
+    return FileResponse(
+        index_path,
+        media_type="text/html",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/assets/{asset_path:path}", include_in_schema=False)
+def frontend_asset(asset_path: str) -> Response:
+    dist_dir = static_dist_dir()
+    assets_root = (dist_dir / "assets").resolve()
+    candidate = (assets_root / asset_path).resolve()
+    try:
+        candidate.relative_to(assets_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Not found") from exc
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(
+        candidate,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/", include_in_schema=False)
+def spa_root() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/login", include_in_schema=False)
+def spa_login() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/admin/users", include_in_schema=False)
+def spa_admin_users() -> Response:
+    return _frontend_index_response()
+
+
+@app.get("/s/{token:path}", include_in_schema=False)
+def spa_public_link(token: str) -> Response:
+    _ = token
+    return _frontend_index_response()

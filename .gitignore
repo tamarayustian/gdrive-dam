@@ -19,5 +19,9 @@ derived/
 # Local SDD/plan workspace
 .superpowers/
 
+# Frontend dependencies and build output
+frontend/node_modules/
+app/static/dist/
+
 # OS noise
 .DS_Store

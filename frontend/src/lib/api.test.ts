@@ -1,0 +1,159 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ApiError,
+  apiFetch,
+  clearCsrfToken,
+  setCsrfToken,
+} from "./api";
+
+function jsonResponse(body: unknown, status = 200) {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ "content-type": "application/json" }),
+    text: vi.fn().mockResolvedValue(text),
+  };
+}
+
+function textResponse(text: string, status = 200, contentType = "text/plain") {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ "content-type": contentType }),
+    text: vi.fn().mockResolvedValue(text),
+  };
+}
+
+const fetchMock = vi.fn();
+
+beforeEach(() => {
+  clearCsrfToken();
+  setCsrfToken("csrf-123");
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+describe("apiFetch", () => {
+  it("sends same-origin credentials and parses JSON for GET without CSRF", async () => {
+    setCsrfToken("csrf-123");
+    fetchMock.mockResolvedValue(jsonResponse({ items: [], total: 0 }));
+
+    const result = await apiFetch<{ total: number }>("/api/search", {
+      method: "GET",
+    });
+
+    expect(result).toEqual({ items: [], total: 0 });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/search");
+    expect(init.credentials).toBe("same-origin");
+    expect(new Headers(init.headers).get("X-CSRF-Token")).toBeNull();
+  });
+
+  it("adds the cached CSRF token header and JSON body for mutations", async () => {
+    setCsrfToken("csrf-123");
+    fetchMock.mockResolvedValue(jsonResponse({ change_event_id: "e1" }));
+
+    await apiFetch("/api/tags/bulk", {
+      method: "POST",
+      body: { item_ids: ["a"], add: [{ kind: "action", label: "baptism" }], remove: [] },
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("X-CSRF-Token")).toBe("csrf-123");
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(init.body)).toEqual({
+      item_ids: ["a"],
+      add: [{ kind: "action", label: "baptism" }],
+      remove: [],
+    });
+    expect(String(init.body)).not.toContain("csrf-123");
+  });
+
+  it("loads the CSRF token from /api/auth/me before a mutation when uncached", async () => {
+    clearCsrfToken();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ csrf_token: "fresh-csrf" }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    await apiFetch("/api/tags/bulk", {
+      method: "POST",
+      body: { item_ids: ["a"], add: [], remove: [] },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/auth/me");
+    expect(fetchMock.mock.calls[0][1].method).toBe("GET");
+    const [, init] = fetchMock.mock.calls[1];
+    expect(new Headers(init.headers).get("X-CSRF-Token")).toBe("fresh-csrf");
+  });
+
+  it("parses backend error envelopes into ApiError with code and message", async () => {
+    setCsrfToken("csrf-123");
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { detail: { code: "last_maintainer", message: "At least one active maintainer must remain" } },
+        409,
+      ),
+    );
+
+    await expect(apiFetch("/api/admin/users/u1", { method: "PATCH", body: { role: "leader" } })).rejects.toMatchObject({
+      name: "ApiError",
+      status: 409,
+      code: "last_maintainer",
+      message: "At least one active maintainer must remain",
+    });
+  });
+
+  it("handles string detail and validation error arrays without HTML leakage", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Item not found" }, 404));
+    await expect(apiFetch("/api/items/missing")).rejects.toMatchObject({
+      status: 404,
+      message: "Item not found",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { detail: [{ loc: ["body", "email"], msg: "invalid email address", type: "value_error" }] },
+        422,
+      ),
+    );
+    await expect(apiFetch("/api/admin/users", { method: "POST", body: {} })).rejects.toMatchObject({
+      status: 422,
+      message: "invalid email address",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      textResponse("<html><body>Internal Server Error</body></html>", 500, "text/html"),
+    );
+    try {
+      await apiFetch("/api/search", { method: "POST", body: {} });
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      const apiError = error as ApiError;
+      expect(apiError.status).toBe(500);
+      expect(apiError.message).not.toContain("<html");
+      expect(apiError.message).toMatch(/something went wrong/i);
+    }
+  });
+
+  it("returns undefined for 204 and empty responses", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 204,
+      headers: new Headers(),
+      text: vi.fn(),
+    });
+    await expect(apiFetch("/api/items/a", { method: "DELETE" })).resolves.toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: vi.fn().mockResolvedValue(""),
+    });
+    await expect(apiFetch("/api/empty")).resolves.toBeUndefined();
+  });
+});
