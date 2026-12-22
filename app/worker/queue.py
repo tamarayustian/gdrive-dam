@@ -22,7 +22,8 @@ Semantics:
   idempotent burst retries). Pass ``worker_id`` to enforce lock ownership.
   Retried failures become queued with backoff
   ``retry_backoff_seconds[min(attempts - 1, len - 1)]``; exhausted failures
-  become terminal ``failed`` and stay in the table.
+  (or ``permanent=True`` failures, e.g. invalid media) become terminal
+  ``failed`` and stay in the table.
 """
 
 from __future__ import annotations
@@ -370,6 +371,7 @@ class JobQueue:
         retry_backoff_seconds: Sequence[int] | None = None,
         *,
         worker_id: str | None = None,
+        permanent: bool = False,
     ) -> Job:
         backoff = _validate_backoff(
             self.retry_backoff_seconds
@@ -401,7 +403,7 @@ class JobQueue:
             locked.locked_at = None
             locked.locked_by = None
             locked.updated_at = now
-            if locked.attempts >= locked.max_attempts:
+            if locked.attempts >= locked.max_attempts or permanent:
                 locked.status = JobStatus.failed.value
                 locked.finished_at = now
             else:

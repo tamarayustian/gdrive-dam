@@ -77,6 +77,8 @@ Apply migrations to the dev database:
   download weights.
 - `EMBEDDING_DIM=512`, `FACE_EMBEDDING_DIM=512`, `THUMBNAIL_MAX_PX=480`,
   `PROXY_MAX_HEIGHT=720`
+- `HMCC_VIDEO_FRAME_COUNT=6` (also `VIDEO_FRAME_COUNT`) — evenly spaced video
+  frames sampled for annotations/face evidence; deterministic midpoints
 - `JOB_STALE_SECONDS=1800` — stale running lease threshold for job reclaim
 - `JOB_RETRY_BACKOFF_SECONDS=60,300,1800` — retry backoff schedule (comma list
   or JSON list)
@@ -101,5 +103,24 @@ Apply migrations to the dev database:
   lazy/fail-closed `LocalModelAnalyzer(settings)`. `analyzer.ArtifactUpload`/
   `BurstTransport` define the derived upload/complete/fail protocol for the
   future burst worker.
+- `media` — local `MediaProbe` metadata extraction (EXIF `DateTimeOriginal` for
+  photos; ffprobe `creation_time` UTC for videos; no mtime guessing),
+  `make_thumbnail`, H.264/AAC ≤720p `make_video_proxy`, and deterministic
+  `extract_video_frames`. Requires local `ffprobe`/`ffmpeg` executables and the
+  Pillow package; no network/model downloads occur during processing.
+- `pipeline.process_file(item, stream, analyzer, artifact_sink)` — pure
+  burst-reusable processing contract: streams the original into a per-job temp
+  directory (always removed in `finally`), derives metadata/thumbnail/poster/
+  proxy/embeddings/captions/faces, and sends only derived artifacts to the
+  sink. `pipeline.process_media(job, ctx)` is the local persistence wrapper:
+  skips deleted/superseded items, purges prior derived rows and calls
+  `ArtifactStore.delete_item` on reprocess/deletion, marks invalid/unsupported
+  media `failed` with `last_error`, and cleans partial state on transient
+  failures so the queue job remains retryable. Original Drive bytes are never
+  persisted in the database, artifact store, derived root or backups.
+- `local_worker.LocalWorker(db, source, analyzer, artifacts, settings=...)` —
+  claims `index_media` jobs with `JobQueue`, runs `process_media`, completes or
+  fails the job with retry/permanent classification (`run_once`), and provides
+  `run_forever` with graceful `SIGTERM`/`SIGINT`/`stop()` handling.
 
 The local `docker-compose.yml` credentials are for development/testing only.

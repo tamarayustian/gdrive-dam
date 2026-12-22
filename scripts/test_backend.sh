@@ -28,7 +28,7 @@ fi
 if [ ! -x .venv/bin/python ]; then
     "$PYTHON_BIN" -m venv .venv
 fi
-if ! .venv/bin/python -c "import fastapi, sqlalchemy, alembic, psycopg, pgvector, pydantic_settings, pytest, httpx" >/dev/null 2>&1; then
+if ! .venv/bin/python -c "import fastapi, sqlalchemy, alembic, psycopg, pgvector, pydantic_settings, pytest, httpx, PIL" >/dev/null 2>&1; then
     .venv/bin/python -m pip install -q --upgrade pip
     .venv/bin/python -m pip install -q -e ".[dev]"
 fi

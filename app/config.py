@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     face_embedding_dim: int = 512
     thumbnail_max_px: int = 480
     proxy_max_height: int = 720
+    video_frame_count: int = Field(
+        default=6,
+        validation_alias=AliasChoices(
+            "HMCC_VIDEO_FRAME_COUNT", "VIDEO_FRAME_COUNT", "video_frame_count"
+        ),
+    )
 
     # Worker/queue and derived artifact limits.
     job_stale_seconds: int = 1800
@@ -105,7 +111,7 @@ class Settings(BaseSettings):
             "job_retry_backoff_seconds must be a list or comma-separated string"
         )
 
-    @field_validator("job_stale_seconds", "artifact_max_bytes")
+    @field_validator("job_stale_seconds", "artifact_max_bytes", "video_frame_count")
     @classmethod
     def _positive_worker_limits(cls, value: int) -> int:
         if value <= 0:
