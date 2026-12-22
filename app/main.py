@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
+from app.api.search import router as search_router
 from app.config import get_settings
 from app.db import get_session
 from app.drive.loop import DriveSyncLoop, drive_sync_should_autostart
@@ -32,6 +33,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Google Drive DAM", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(admin_router)
+app.include_router(search_router)
 
 
 @app.get("/healthz")
