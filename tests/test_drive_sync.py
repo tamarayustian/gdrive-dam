@@ -1292,6 +1292,31 @@ def test_lifespan_exposes_drive_loop_and_disabled_without_credentials(
     loop.stop()
 
 
+def test_lifespan_respects_drive_sync_disabled_even_with_env_credentials(
+    monkeypatch,
+    db_session,
+    settings: Settings,
+) -> None:
+    settings.drive_sync_enabled = False
+    settings.drive_ids = ["drive-main"]
+    settings.google_service_account_file = Path("/srv/secrets/fake-service-account.json")
+    settings.google_drive_access_token = "fake-token"
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.main.DriveSyncLoop",
+        lambda cfg: DriveSyncLoop(
+            cfg,
+            source=FakeDriveSource(),
+            queue_factory=lambda db: FakeQueue(),
+            poll_seconds=0.05,
+        ),
+    )
+    with TestClient(app, base_url="https://testserver") as test_client:
+        loop = test_client.app.state.drive_loop
+        assert isinstance(loop, DriveSyncLoop)
+        assert loop.running is False
+
+
 def test_lifespan_starts_and_stops_loop_with_injected_fake(
     monkeypatch,
     db_session,

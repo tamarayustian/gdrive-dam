@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 
+# Test isolation: a developer shell may export real Drive credentials; keep
+# the app lifespan from autostarting the background sync loop in TestClient.
+os.environ["DRIVE_SYNC_ENABLED"] = "false"
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, func, select, text

@@ -9,6 +9,7 @@ import {
 } from "../lib/format";
 import type {
   MediaType,
+  PublicFacets,
   PublicItem,
   PublicItemDetail,
   PublicLinkPage,
@@ -16,6 +17,67 @@ import type {
 } from "../lib/types";
 
 const PER_PAGE = 48;
+
+interface PublicFilters {
+  query: string;
+  mediaType: "" | MediaType;
+  personId: string;
+  speakerId: string;
+  groupId: string;
+  eventTags: string[];
+}
+
+const EMPTY_FILTERS: PublicFilters = {
+  query: "",
+  mediaType: "",
+  personId: "",
+  speakerId: "",
+  groupId: "",
+  eventTags: [],
+};
+
+function emptyFacets(): PublicFacets {
+  return { people: [], speakers: [], ministry_groups: [], event_tags: [] };
+}
+
+function normalizeFacets(value: PublicFacets | undefined | null): PublicFacets {
+  return {
+    people: Array.isArray(value?.people) ? value.people : [],
+    speakers: Array.isArray(value?.speakers) ? value.speakers : [],
+    ministry_groups: Array.isArray(value?.ministry_groups)
+      ? value.ministry_groups
+      : [],
+    event_tags: Array.isArray(value?.event_tags) ? value.event_tags : [],
+  };
+}
+
+function buildSearchPayload(
+  filters: PublicFilters,
+  page: number,
+): PublicSearchRequest {
+  const payload: PublicSearchRequest = { page, per_page: PER_PAGE };
+  const cleaned = filters.query.trim();
+  if (cleaned) payload.q = cleaned;
+  if (filters.personId) payload.person_ids = [filters.personId];
+  if (filters.speakerId) payload.speaker_ids = [filters.speakerId];
+  if (filters.groupId) payload.ministry_group_ids = [filters.groupId];
+  if (filters.eventTags.length > 0) payload.event_tags = [...filters.eventTags];
+  if (filters.mediaType) payload.media_type = filters.mediaType;
+  return payload;
+}
+
+function deriveHasMore(result: {
+  has_more?: unknown;
+  page?: number;
+  per_page?: number;
+  total?: number;
+}): boolean {
+  if (typeof result.has_more === "boolean") return result.has_more;
+  const page = Number.isFinite(result.page) ? Number(result.page) : 1;
+  const perPage = Number.isFinite(result.per_page) ? Number(result.per_page) : PER_PAGE;
+  const total = Number.isFinite(result.total) ? Number(result.total) : 0;
+  return page * perPage < total;
+}
 
 interface PublicViewerPageProps {
   token: string;
@@ -33,13 +95,25 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
   );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pageData, setPageData] = useState<PublicLinkPage | null>(null);
+  const [facets, setFacets] = useState<PublicFacets>(emptyFacets);
   const [items, setItems] = useState<PublicItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [perPage, setPerPage] = useState(PER_PAGE);
+  const [hasMore, setHasMore] = useState(false);
   const [queryText, setQueryText] = useState("");
   const [mediaType, setMediaType] = useState<"" | MediaType>("");
+  const [personId, setPersonId] = useState("");
+  const [speakerId, setSpeakerId] = useState("");
+  const [groupId, setGroupId] = useState("");
+  const [eventTags, setEventTags] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searched, setSearched] = useState(false);
+  const activeFiltersRef = useRef<PublicFilters>(EMPTY_FILTERS);
+  const modeRef = useRef<"gallery" | "search">("gallery");
 
   const [selectedItem, setSelectedItem] = useState<PublicItem | null>(null);
   const [detail, setDetail] = useState<PublicItemDetail | null>(null);
@@ -60,8 +134,17 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
         const result = await api.getPublicLink(token, 1, PER_PAGE, signal);
         if (seq !== loadSeq.current || signal?.aborted) return;
         setPageData(result);
+        setFacets(normalizeFacets(result?.facets));
         setItems(Array.isArray(result?.items) ? result.items : []);
         setTotal(Number.isFinite(result?.total) ? result.total : 0);
+        setCurrentPage(Number.isFinite(result?.page) ? Number(result.page) : 1);
+        setPerPage(Number.isFinite(result?.per_page) ? Number(result.per_page) : PER_PAGE);
+        setHasMore(deriveHasMore(result));
+        setSearched(false);
+        setLoadingMore(false);
+        setLoadMoreError(null);
+        modeRef.current = "gallery";
+        activeFiltersRef.current = EMPTY_FILTERS;
         setStatus("ready");
       } catch (caught) {
         if (seq !== loadSeq.current || signal?.aborted) return;
@@ -87,27 +170,27 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
     };
   }, [loadLink]);
 
-  const runSearch = async (
-    queryValue: string,
-    mediaValue: "" | MediaType,
-    markSearched: boolean,
-  ) => {
+  const runSearch = async (filters: PublicFilters, markSearched: boolean) => {
     if (!pageData) return;
     searchController.current?.abort();
     const controller = new AbortController();
     searchController.current = controller;
     const seq = ++searchSeq.current;
+    modeRef.current = "search";
+    activeFiltersRef.current = filters;
     setSearching(true);
+    setLoadingMore(false);
     setSearchError(null);
-    const payload: PublicSearchRequest = { page: 1, per_page: PER_PAGE };
-    const cleaned = queryValue.trim();
-    if (cleaned) payload.q = cleaned;
-    if (mediaValue) payload.media_type = mediaValue;
+    setLoadMoreError(null);
+    const payload = buildSearchPayload(filters, 1);
     try {
       const result = await api.searchPublicLink(token, payload, controller.signal);
       if (seq !== searchSeq.current || controller.signal.aborted) return;
       setItems(Array.isArray(result?.items) ? result.items : []);
       setTotal(Number.isFinite(result?.total) ? result.total : 0);
+      setCurrentPage(Number.isFinite(result?.page) ? Number(result.page) : 1);
+      setPerPage(Number.isFinite(result?.per_page) ? Number(result.per_page) : PER_PAGE);
+      setHasMore(deriveHasMore(result));
       setSearched(markSearched);
     } catch (caught) {
       if (seq !== searchSeq.current || controller.signal.aborted) return;
@@ -124,13 +207,72 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
 
   const handleSearchSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void runSearch(queryText, mediaType, true);
+    void runSearch(
+      { query: queryText, mediaType, personId, speakerId, groupId, eventTags },
+      true,
+    );
   };
 
   const handleClearSearch = () => {
     setQueryText("");
     setMediaType("");
-    void runSearch("", "", false);
+    setPersonId("");
+    setSpeakerId("");
+    setGroupId("");
+    setEventTags([]);
+    void runSearch(EMPTY_FILTERS, false);
+  };
+
+  const toggleEventTag = (tag: string) => {
+    setEventTags((previous) =>
+      previous.includes(tag)
+        ? previous.filter((entry) => entry !== tag)
+        : [...previous, tag],
+    );
+  };
+
+  const loadMore = async () => {
+    if (!hasMore || searching || loadingMore) return;
+    searchController.current?.abort();
+    const controller = new AbortController();
+    searchController.current = controller;
+    const seq = ++searchSeq.current;
+    const nextPage = currentPage + 1;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const result =
+        modeRef.current === "search"
+          ? await api.searchPublicLink(
+              token,
+              buildSearchPayload(activeFiltersRef.current, nextPage),
+              controller.signal,
+            )
+          : await api.getPublicLink(token, nextPage, perPage, controller.signal);
+      if (seq !== searchSeq.current || controller.signal.aborted) return;
+      const nextItems = Array.isArray(result?.items) ? result.items : [];
+      setItems((previous) => [...previous, ...nextItems]);
+      setTotal(Number.isFinite(result?.total) ? Number(result.total) : total);
+      setCurrentPage(
+        Number.isFinite(result?.page) ? Number(result.page) : nextPage,
+      );
+      setPerPage(
+        Number.isFinite(result?.per_page) ? Number(result.per_page) : perPage,
+      );
+      setHasMore(deriveHasMore(result));
+    } catch (caught) {
+      if (seq !== searchSeq.current || controller.signal.aborted) return;
+      if (isAbortError(caught)) return;
+      if (isUnavailableError(caught)) {
+        setStatus("unavailable");
+        return;
+      }
+      setLoadMoreError(errorMessage(caught));
+    } finally {
+      if (seq === searchSeq.current && !controller.signal.aborted) {
+        setLoadingMore(false);
+      }
+    }
   };
 
   const closeDetail = () => {
@@ -285,11 +427,98 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
                   <option value="video">Videos</option>
                 </select>
               </div>
+              {facets.people.length > 0 ? (
+                <div className="form-field">
+                  <label className="field-label" htmlFor="public-gallery-person">
+                    Person
+                  </label>
+                  <select
+                    id="public-gallery-person"
+                    className="table-select"
+                    value={personId}
+                    onChange={(event) => setPersonId(event.target.value)}
+                    disabled={searching}
+                  >
+                    <option value="">All people</option>
+                    {facets.people.map((person) => (
+                      <option key={person.id} value={person.id}>
+                        {person.label || person.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+              {facets.speakers.length > 0 ? (
+                <div className="form-field">
+                  <label className="field-label" htmlFor="public-gallery-speaker">
+                    Speaker
+                  </label>
+                  <select
+                    id="public-gallery-speaker"
+                    className="table-select"
+                    value={speakerId}
+                    onChange={(event) => setSpeakerId(event.target.value)}
+                    disabled={searching}
+                  >
+                    <option value="">All speakers</option>
+                    {facets.speakers.map((speaker) => (
+                      <option key={speaker.id} value={speaker.id}>
+                        {speaker.label || speaker.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+              {facets.ministry_groups.length > 0 ? (
+                <div className="form-field">
+                  <label className="field-label" htmlFor="public-gallery-group">
+                    Ministry group
+                  </label>
+                  <select
+                    id="public-gallery-group"
+                    className="table-select"
+                    value={groupId}
+                    onChange={(event) => setGroupId(event.target.value)}
+                    disabled={searching}
+                  >
+                    <option value="">All ministry groups</option>
+                    {facets.ministry_groups.map((group) => (
+                      <option key={group.id} value={group.id}>
+                        {group.label || group.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+              {facets.event_tags.length > 0 ? (
+                <fieldset className="form-field public-facet-fieldset">
+                  <legend className="field-label">Event tags</legend>
+                  <div className="public-facet-options">
+                    {facets.event_tags.map((tag) => (
+                      <label key={tag} className="public-facet-check">
+                        <input
+                          type="checkbox"
+                          checked={eventTags.includes(tag)}
+                          onChange={() => toggleEventTag(tag)}
+                          disabled={searching}
+                        />
+                        <span>{tag}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              ) : null}
               <div className="public-search-actions">
                 <button type="submit" className="btn btn-primary" disabled={searching}>
                   {searching ? "Searching…" : "Search gallery"}
                 </button>
-                {queryText || mediaType || searched ? (
+                {queryText ||
+                mediaType ||
+                personId ||
+                speakerId ||
+                groupId ||
+                eventTags.length > 0 ||
+                searched ? (
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -388,6 +617,24 @@ export function PublicViewerPage({ token }: PublicViewerPageProps) {
                 </li>
               ))}
             </ul>
+          ) : null}
+
+          {loadMoreError ? (
+            <p className="form-error" role="alert">
+              {loadMoreError}
+            </p>
+          ) : null}
+          {hasMore ? (
+            <div className="public-load-more">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void loadMore()}
+                disabled={loadingMore || searching}
+              >
+                {loadingMore ? "Loading more…" : "Load more"}
+              </button>
+            </div>
           ) : null}
         </main>
       ) : null}

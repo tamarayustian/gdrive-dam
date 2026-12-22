@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { AppHeader } from "../components/AppHeader";
 import { api, isAbortError } from "../lib/api";
-import { absolutePublicUrl, errorMessage, formatDateTime } from "../lib/format";
+import { absolutePublicUrl, actorDisplayName, errorMessage, formatDateTime } from "../lib/format";
 import { Link } from "../lib/router";
 import type { LinkSummary } from "../lib/types";
 
@@ -204,6 +204,12 @@ export function LinksPage() {
                       <span className="chip chip-sage">
                         {link.item_count} {link.item_count === 1 ? "item" : "items"}
                       </span>
+                      {link.unavailable_item_count > 0 ? (
+                        <span className="chip chip-amber">
+                          {link.unavailable_item_count} unavailable{" "}
+                          {link.unavailable_item_count === 1 ? "item" : "items"} hidden
+                        </span>
+                      ) : null}
                     </div>
                     <a
                       className="link-url"
@@ -221,7 +227,7 @@ export function LinksPage() {
                       <dd>
                         {formatDateTime(link.created_at) || "Unknown time"}
                         {" · "}
-                        <span>Created by {link.created_by ?? "unknown"}</span>
+                        <span>Created by {actorDisplayName(link.created_by_name, link.created_by)}</span>
                       </dd>
                     </div>
                     <div>
@@ -229,13 +235,24 @@ export function LinksPage() {
                       <dd>
                         {formatDateTime(link.updated_at) || "Unknown time"}
                         {" · "}
-                        <span>Updated by {link.updated_by ?? "unknown"}</span>
+                        <span>Updated by {actorDisplayName(link.updated_by_name, link.updated_by)}</span>
                       </dd>
                     </div>
                     <div>
                       <dt>Last change note</dt>
                       <dd>{link.last_change_note || "No note"}</dd>
                     </div>
+                    {link.unavailable_item_count > 0 ? (
+                      <div>
+                        <dt>Unavailable items</dt>
+                        <dd>
+                          {link.unavailable_item_count} linked{" "}
+                          {link.unavailable_item_count === 1 ? "item is" : "items are"}{" "}
+                          unavailable and hidden from the public gallery. Editing the
+                          snapshot replaces membership with the ready items shown.
+                        </dd>
+                      </div>
+                    ) : null}
                   </dl>
 
                   <div className="link-actions">

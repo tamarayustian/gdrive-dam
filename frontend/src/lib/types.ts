@@ -20,6 +20,9 @@ export interface Me {
 
 export type MediaType = "photo" | "video";
 
+/** API face bbox contract: [x, y, w, h] normalized 0..1, or null when unavailable. */
+export type BBox = [number, number, number, number];
+
 export type EntityKind = "person" | "speaker" | "ministry_group";
 
 export interface Entity {
@@ -110,7 +113,7 @@ export interface AutoAnnotation {
 export interface ItemFace {
   id: string;
   frame_time_s: number | null;
-  bbox: number[] | null;
+  bbox: BBox | null;
   det_score: number | null;
   model: string | null;
   cluster_status: string | null;
@@ -194,7 +197,7 @@ export interface FaceObservation {
   id: string;
   item_id: string;
   frame_time_s: number | null;
-  bbox: number[] | null;
+  bbox: BBox | null;
   det_score: number | null;
   model: string | null;
 }
@@ -258,10 +261,14 @@ export interface LinkSummary {
   status: string;
   download_enabled: boolean;
   created_by: string | null;
+  created_by_name: string | null;
   created_at: string | null;
   updated_by: string | null;
+  updated_by_name: string | null;
   updated_at: string | null;
   last_change_note: string | null;
+  /** Ready-visible snapshot items hidden because the item became non-ready/trashed. */
+  unavailable_item_count: number;
 }
 
 export interface LinkSnapshotItem {
@@ -330,6 +337,19 @@ export interface PublicItemDetail extends PublicItem {
   artifacts: MediaArtifact[];
 }
 
+export interface PublicFacetEntity {
+  id: string;
+  name: string;
+  label: string;
+}
+
+export interface PublicFacets {
+  people: PublicFacetEntity[];
+  speakers: PublicFacetEntity[];
+  ministry_groups: PublicFacetEntity[];
+  event_tags: string[];
+}
+
 export interface PublicLinkPage {
   title: string;
   download_enabled: boolean;
@@ -337,6 +357,7 @@ export interface PublicLinkPage {
   page: number;
   per_page: number;
   has_more: boolean;
+  facets: PublicFacets;
   items: PublicItem[];
 }
 
@@ -345,13 +366,16 @@ export interface PublicSearchResponse {
   total: number;
   page: number;
   per_page: number;
-  has_more?: boolean;
+  has_more: boolean;
 }
 
 export interface PublicSearchRequest {
   q?: string;
-  media_type?: MediaType;
+  person_ids?: string[];
+  speaker_ids?: string[];
+  ministry_group_ids?: string[];
   event_tags?: string[];
+  media_type?: MediaType;
   date_from?: string;
   date_to?: string;
   page?: number;

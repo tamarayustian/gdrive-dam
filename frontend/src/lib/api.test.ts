@@ -190,11 +190,22 @@ describe("apiFetch", () => {
   it("public client calls omit session credentials and never load CSRF", async () => {
     clearCsrfToken();
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ items: [], total: 0, page: 1, per_page: 48 }),
+      jsonResponse({ items: [], total: 0, page: 1, per_page: 48, has_more: false }),
     );
 
-    const { searchPublicLink, getPublicLink } = await import("./api");
-    await searchPublicLink("tok-123", { q: "baptism", page: 1, per_page: 48 });
+    const { searchPublicLink, getPublicLink, getPublicItem } = await import("./api");
+    await searchPublicLink("tok-123", {
+      q: "baptism",
+      person_ids: ["person-1"],
+      speaker_ids: ["speaker-1"],
+      ministry_group_ids: ["group-1"],
+      event_tags: ["Baptism"],
+      media_type: "photo",
+      date_from: "2026-01-01T00:00:00Z",
+      date_to: "2026-12-31T23:59:59Z",
+      page: 2,
+      per_page: 48,
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
@@ -202,16 +213,39 @@ describe("apiFetch", () => {
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("omit");
     expect(new Headers(init.headers).get("X-CSRF-Token")).toBeNull();
-    expect(JSON.parse(init.body)).toEqual({ q: "baptism", page: 1, per_page: 48 });
+    expect(JSON.parse(init.body)).toEqual({
+      q: "baptism",
+      person_ids: ["person-1"],
+      speaker_ids: ["speaker-1"],
+      ministry_group_ids: ["group-1"],
+      event_tags: ["Baptism"],
+      media_type: "photo",
+      date_from: "2026-01-01T00:00:00Z",
+      date_to: "2026-12-31T23:59:59Z",
+      page: 2,
+      per_page: 48,
+    });
+    expect(JSON.parse(init.body)).not.toHaveProperty("personIds");
+    expect(JSON.parse(init.body)).not.toHaveProperty("scope_item_ids");
+    expect(JSON.parse(init.body)).not.toHaveProperty("csrf_token");
 
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ title: "Shared", download_enabled: false, items: [] }),
+      jsonResponse({ title: "Shared", download_enabled: false, facets: { people: [], speakers: [], ministry_groups: [], event_tags: [] }, items: [] }),
     );
     await getPublicLink("tok-123", 1, 48);
     const [getUrl, getInit] = fetchMock.mock.calls[1];
     expect(getUrl).toBe("/api/public/links/tok-123?page=1&per_page=48");
     expect(getInit.credentials).toBe("omit");
     expect(new Headers(getInit.headers).get("X-CSRF-Token")).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "item-1" }));
+    await getPublicItem("tok-123", "item-1");
+    const [itemUrl, itemInit] = fetchMock.mock.calls[2];
+    expect(itemUrl).toBe("/api/public/links/tok-123/items/item-1");
+    expect(itemInit.credentials).toBe("omit");
+    expect(new Headers(itemInit.headers).get("X-CSRF-Token")).toBeNull();
+    // Public calls never fall back to /api/auth/me to fetch CSRF.
+    expect(fetchMock.mock.calls.some(([calledUrl]) => calledUrl === "/api/auth/me")).toBe(false);
   });
 
   it("propagates abort errors unchanged instead of wrapping them as network_error", async () => {

@@ -34,6 +34,16 @@ export const TAG_KIND_ORDER: TagKind[] = [
   "ministry_group",
 ];
 
+export function actorDisplayName(
+  name: string | null | undefined,
+  id: string | null | undefined,
+): string {
+  const cleanedName = typeof name === "string" ? name.trim() : "";
+  if (cleanedName) return cleanedName;
+  const cleanedId = typeof id === "string" ? id.trim() : "";
+  return cleanedId || "unknown";
+}
+
 export function roleLabel(role: Role | string | null | undefined): string {
   if (!role) return "";
   return ROLE_LABELS[role as Role] ?? role;

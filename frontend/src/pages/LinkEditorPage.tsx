@@ -8,7 +8,7 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import { AppHeader } from "../components/AppHeader";
 import { api, isAbortError } from "../lib/api";
-import { absolutePublicUrl, errorMessage, formatDate, formatDateTime } from "../lib/format";
+import { absolutePublicUrl, actorDisplayName, errorMessage, formatDate, formatDateTime } from "../lib/format";
 import { Link, navigate } from "../lib/router";
 import type {
   LinkDetail,
@@ -476,7 +476,7 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
                 <dd>
                   {formatDateTime(link.created_at) || "Unknown time"}
                   {" · "}
-                  <span>Created by {link.created_by ?? "unknown"}</span>
+                  <span>Created by {actorDisplayName(link.created_by_name, link.created_by)}</span>
                 </dd>
               </div>
               <div>
@@ -484,7 +484,7 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
                 <dd>
                   {formatDateTime(link.updated_at) || "Unknown time"}
                   {" · "}
-                  <span>Updated by {link.updated_by ?? "unknown"}</span>
+                  <span>Updated by {actorDisplayName(link.updated_by_name, link.updated_by)}</span>
                 </dd>
               </div>
               <div>
@@ -608,6 +608,16 @@ export function LinkEditorPage({ linkId }: LinkEditorPageProps) {
                 ))}
               </ul>
             )}
+
+            {!isNew && (link?.unavailable_item_count ?? 0) > 0 ? (
+              <p className="panel-note snapshot-unavailable" role="status">
+                {link?.unavailable_item_count} linked snapshot{" "}
+                {(link?.unavailable_item_count ?? 0) === 1 ? "item is" : "items are"}{" "}
+                unavailable (trashed or deleted) and hidden from the public gallery.
+                Saving the snapshot replaces the selection with the ready items listed
+                above.
+              </p>
+            ) : null}
 
             {!isNew ? (
               <>

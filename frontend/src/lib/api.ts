@@ -591,8 +591,13 @@ export function searchPublicLink(
     per_page: payload.per_page ?? 48,
   };
   if (payload.q !== undefined && payload.q.trim()) safePayload.q = payload.q.trim();
-  if (payload.media_type) safePayload.media_type = payload.media_type;
+  if (payload.person_ids?.length) safePayload.person_ids = payload.person_ids;
+  if (payload.speaker_ids?.length) safePayload.speaker_ids = payload.speaker_ids;
+  if (payload.ministry_group_ids?.length) {
+    safePayload.ministry_group_ids = payload.ministry_group_ids;
+  }
   if (payload.event_tags?.length) safePayload.event_tags = payload.event_tags;
+  if (payload.media_type) safePayload.media_type = payload.media_type;
   if (payload.date_from) safePayload.date_from = payload.date_from;
   if (payload.date_to) safePayload.date_to = payload.date_to;
   return publicFetch<PublicSearchResponse>(

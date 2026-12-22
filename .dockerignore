@@ -1,0 +1,26 @@
+# Keep the Docker build context minimal and free of secrets/local caches.
+.git
+.gitignore
+.superpowers
+.venv
+.venv/
+node_modules
+frontend/node_modules
+frontend/dist
+app/static/dist
+derived
+backups
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+**/*.py[cod]
+*.egg-info
+.coverage
+htmlcov
+
+# Never send local env/secrets into the build context; keep the placeholder
+# template only for reference (the image does not COPY deploy/.env*).
+**/.env
+**/.env.*
+!deploy/.env.example

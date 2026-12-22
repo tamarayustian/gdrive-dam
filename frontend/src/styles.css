@@ -3051,6 +3051,11 @@ a {
   margin-top: 12px;
 }
 
+.snapshot-unavailable {
+  margin-top: 12px;
+  color: var(--clay, var(--muted));
+}
+
 .picker-search {
   margin-bottom: 12px;
 }
@@ -3198,9 +3203,38 @@ a {
 
 .public-search-form {
   display: grid;
-  grid-template-columns: minmax(220px, 1.6fr) minmax(150px, 0.5fr) auto;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   align-items: end;
   gap: 12px;
+}
+
+.public-facet-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.public-facet-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: 40px;
+  align-items: center;
+}
+
+.public-facet-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.public-load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 22px;
 }
 
 .public-search-actions {

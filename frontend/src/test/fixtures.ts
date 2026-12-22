@@ -172,10 +172,13 @@ export function makeLinkSummary(
     status: "active",
     download_enabled: true,
     created_by: "user-team_member",
+    created_by_name: "Tess Team",
     created_at: "2026-04-12T09:30:00+00:00",
     updated_by: "user-team_member",
+    updated_by_name: "Tess Team",
     updated_at: "2026-04-13T10:15:00+00:00",
     last_change_note: "Initial share",
+    unavailable_item_count: 0,
     ...overrides,
   };
 }
@@ -195,7 +198,7 @@ export function makeLinkDetail(
     },
   ], ...summary } = overrides;
   return {
-    ...makeLinkSummary(id, summary),
+    ...makeLinkSummary(id, { item_count: items.length, ...summary }),
     items,
   };
 }

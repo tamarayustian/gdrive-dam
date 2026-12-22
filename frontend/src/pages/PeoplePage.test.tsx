@@ -82,7 +82,8 @@ describe("PeoplePage", () => {
     expect(img).toHaveAttribute("src", "/api/items/item-a/thumbnail");
     expect(screen.getByText(/Frame at 0:04/i)).toBeInTheDocument();
     expect(screen.getByText(/Detection 0.95/i)).toBeInTheDocument();
-    expect(screen.getByText(/Bounding box/i)).toBeInTheDocument();
+    const bboxLine = screen.getByText(/Bounding box \[x, y, w, h\]/i);
+    expect(bboxLine).toHaveTextContent("Bounding box [x, y, w, h] 0.10, 0.20, 0.30, 0.40");
 
     const confirmed = screen.getByRole("region", { name: "Confirmed people" });
     expect(within(confirmed).getByText("Alice Tan")).toBeInTheDocument();

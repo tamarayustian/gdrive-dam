@@ -69,9 +69,18 @@ the HKD 150–300/month target, report the trade-off before full backfill.
 - Create a separate Google OAuth **web** client for user sign-in; set
   `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and redirect URI
   `https://<dam-host>/auth/google/callback`.
-- Users cannot self-register. The first maintainer is provisioned in the
-  database/admin bootstrap path; then a maintainer/leader approves Google
-  accounts by exact email and assigns roles:
+- Users cannot self-register. Provision the first maintainer/allowlist row with
+  the idempotent Google-only CLI (no passwords accepted):
+  ```bash
+  DATABASE_URL=postgresql+psycopg://... ./scripts/bootstrap_maintainer.py \
+    --email maintainer@example.org --name "Library Maintainer" --role maintainer
+  ```
+  `--name` is optional (omitted preserves an existing display name) and
+  `--role` defaults to `maintainer` (also accepts `leader`, `team_member`,
+  `regular_member`). Re-running updates the same case-insensitive email to
+  active/approved. There are **no** built-in admin trigger/bootstrap endpoints;
+  after bootstrap, a maintainer/leader approves Google accounts through
+  `/api/admin/users` by exact email and assigns roles:
   - maintainer: all content, system, allowlist, links, undo
   - leader: content, links, allowlist help (cannot modify maintainers), undo
   - team_member: content, links, undo
@@ -103,7 +112,21 @@ the HKD 150–300/month target, report the trade-off before full backfill.
   `insightface`/onnxruntime as appropriate) during image/model provisioning
   in a private build step or local wheelhouse; do not download weights at
   runtime. `ffmpeg`/`ffprobe` and Pillow are included in the image for local
-  metadata/thumbnail/proxy/frame extraction.
+  metadata/thumbnail/proxy/frame extraction. Standard Pillow handles
+  JPEG/PNG/WebP/TIFF/GIF/BMP; `.heic`/`.heif` extensions are recognized for
+  classification, but real HEIC/HEIF (and camera RAW) decoding is not included
+  in the base image and is a **PENDING** production gate requiring a validated
+  local plugin/build step (e.g. pillow-heif/libheif) or documented conversion
+  path.
+- Candidate face clustering defaults are configurable via
+  `FACE_CLUSTER_SIMILARITY_THRESHOLD=0.6` (`(0, 1]`),
+  `FACE_CLUSTER_MIN_SCORE=0.6` (`[0, 1]`) and
+  `FACE_CLUSTER_MIN_BBOX_FRACTION=0.02` (`[0, 1]`); faces below a gate remain
+  inspectable observations but are not suggested as unnamed candidates.
+- Optional path/env settings treat empty/whitespace values safely:
+  `GOOGLE_SERVICE_ACCOUNT_FILE=` / `BURST_SCRATCH_ROOT=` mean unset (allowing
+  OAuth access-token fallback / worker defaults), and `GOOGLE_REDIRECT_URI=`
+  falls back to `http://localhost:8000/auth/google/callback`.
 - Verify offline model loading and a small sample end-to-end before enabling
   production sync; `MODEL_DEVICE=cpu` is the VPS default.
 
@@ -228,9 +251,13 @@ used: models run locally on the rented burst host.
 
 ## 5. Upload and index lifecycle
 
-- Drive sync (in-process loop, `DRIVE_POLL_SECONDS`, or admin triggers) scans
-  Shared Drive media and change feed; originals are never downloaded into
-  persistent storage by sync.
+- Drive sync is an in-process background loop started by the app lifespan only
+  when `DRIVE_SYNC_ENABLED=true`, `DRIVE_IDS` is non-empty and a service-account
+  file or read-only access token is configured; it polls at `DRIVE_POLL_SECONDS`
+  and scans Shared Drive media and change feed. There is no manual/admin sync
+  trigger endpoint. Originals are never downloaded into persistent storage by
+  sync. Test runners force `DRIVE_SYNC_ENABLED=false` so local developer
+  credentials cannot autostart polling in TestClient lifespan.
 - Sync creates/updates `drive_items` and enqueues `index_media` jobs with
   payload `{drive_file_id, drive_id, revision}` and dedupe keys
   `index_media:{file_id}:{revision}` (reprocess uses `:reprocess:N`).
@@ -248,6 +275,16 @@ used: models run locally on the rented burst host.
   embeddings, annotations, face observations and artifact relpaths.
 - Tags/entity/face-cluster/undo changes are human-only `ChangeEvent` rows;
   indexing never creates `ChangeEvent` or modifies audience links.
+- Orphan derived-artifact cleanup: deleting/trashing an item triggers a
+  targeted cleanup after commit, and each successful sync poll runs a full
+  sweep (`cleanup_orphan_artifacts`). It deletes only unreferenced generation
+  directories/legacy files inside the resolved derived root while holding the
+  existing generation advisory lock, keeps `media_artifacts`-referenced
+  generations, protects active burst generations, skips locked/in-flight work,
+  is idempotent, logs failures without failing sync, and never touches
+  originals or non-artifact paths. The full sweep walks all derived item
+  directories each poll (acceptable for pilot scale; throttle later if the
+  derived root becomes large).
 
 ## 6. Backups and restore smoke
 
@@ -305,9 +342,13 @@ used: models run locally on the rented burst host.
 - Health: `curl -fsS http://127.0.0.1:8000/healthz` returns `{"status":"ok",
   "database":"ok"}`; Compose healthchecks cover app and db.
 - Logs: `docker compose -f deploy/docker-compose.vps.yml logs -f app worker db`.
-  Access logs are at the reverse proxy/tunnel; mask `/s/` and
-  `/api/public/links/` tokens there. App logs never log `BURST_SHARED_TOKEN`,
-  session cookies, CSRF tokens, Google secrets or public link tokens.
+  The Compose app command and Dockerfile default start uvicorn with
+  `--no-access-log`, so public link tokens in `/s/<token>` and
+  `/api/public/links/<token>` are not written to app container access logs.
+  Access logs are still produced at the reverse proxy/tunnel; mask `/s/` and
+  `/api/public/links/` tokens there (disable or redact access logging for
+  those paths). App logs never log `BURST_SHARED_TOKEN`, session cookies, CSRF
+  tokens, Google secrets or public link tokens.
 - Alert/monitor: disk usage on PostgreSQL/derived/backups (and `/tmp` for
   proxy uploads), container restarts, healthcheck failures, failed/stale job
   counts, backup age/checksum, TLS certificate expiry, repeated 401/429/5xx.
@@ -318,7 +359,10 @@ used: models run locally on the rented burst host.
 
 - `deploy/.env` is untracked (`.gitignore` ignores `.env`/`.env.*` except
   `.env.example`), `chmod 600`, never committed, pasted in tickets, or baked
-  into images. `deploy/.env.example` contains placeholders only.
+  into images. Root `.dockerignore` also excludes `.env*`/secrets, `.git`,
+  `.venv`, `node_modules`, `derived`, `.superpowers`, build output and caches
+  from the Docker build context; `deploy/.env.example` contains placeholders
+  only and is not copied into the image.
 - Generate `SESSION_SECRET` and `BURST_SHARED_TOKEN` with at least 32–64
   random bytes (`openssl rand -base64 48`); use distinct values per
   environment. Rotate burst token after backfill/teardown or on suspicion.
@@ -336,12 +380,26 @@ used: models run locally on the rented burst host.
   `404 link_unavailable` without echoing/token enumeration. Tokens are never
   logged or included in rate-limit keys (rate limit keys use a hash).
 - Downloads are disabled per-link by default policy toggle as needed
-  (`download_enabled=false` denies original download while metadata/thumb/
-  stream rules apply); disable/re-enable keeps the same link ID and token
-  regeneration is not implicit. Links use a frozen snapshot of ready items
-  unless explicitly replaced; link edits never create `ChangeEvent` rows.
-- Serve only over HTTPS; mask public-link paths in reverse proxy access logs;
-  share URLs through appropriate channels; disable compromised links.
+  (`download_enabled=false` hides download controls and returns `403` on the
+  `/download` endpoint while metadata/thumbnail/stream/detail routes continue
+  to work); disable/re-enable keeps the same link ID and token regeneration is
+  not implicit. Links use a frozen snapshot of ready items unless explicitly
+  replaced; link edits never create `ChangeEvent` rows. Link management counts/
+  items show only ready-visible snapshot items and report
+  `unavailable_item_count` for trashed/deleted hidden rows without exposing
+  their metadata; the internal membership list is only rewritten by an explicit
+  snapshot replace.
+- Public gallery/search facets (people, speakers, ministry groups, event tags)
+  are computed from the ready snapshot only; outside-snapshot entities/tags,
+  aliases and library-wide counts are never returned. Public search accepts
+  `q`, `person_ids`, `speaker_ids`, `ministry_group_ids`, `event_tags`,
+  `media_type`, `date_from`, `date_to`, `page`, `per_page` and the server
+  overwrites any caller scope with the link snapshot. The viewer paginates with
+  `has_more`/Load more for gallery and search instead of truncating at 48.
+- Serve only over HTTPS; uvicorn access logging is disabled in Compose/
+  Dockerfile and reverse-proxy access logs must also mask `/s/` and
+  `/api/public/links/` paths; share URLs through appropriate channels; disable
+  compromised links.
 - In-memory public search rate limiting is per-process and resets on restart;
   add reverse-proxy/WAF rate limits for internet-facing production if needed.
   `download_enabled` and link snapshots do not make originals public beyond
@@ -354,11 +412,18 @@ used: models run locally on the rented burst host.
   storage.
 - Tests verify burst API/worker roundtrip offline with fake Drive/analyzer,
   benchmark math/gate boundaries, script syntax and actionable missing-tool/
-  refused-production errors. Real Google Workspace/Drive credentials, real
-  local model weights/runtime, real GPU provider/region/benchmark, real 11 TB
-  backfill, real Wasabi/B2/Drive storage gate, real `age` backup/restore smoke
-  on VPS and real TLS/domain/reverse proxy remain **PENDING** production
-  gates. Record evidence before go-live; never fabricate a pilot pass.
+  refused-production errors. Deferred pilot scalability/HEIC handling is
+  explicit: real HEIC/HEIF/RAW decoding requires additional local build/plugin
+  work and real sample validation; the orphan derived-artifact sweep scans all
+  derived item directories per poll; public search rate limiting is in-memory
+  per process; and the public viewer loads 48 items per page with Load more.
+  Real Google Workspace/Shared Drive admin setup and credentials, real Google
+  OAuth/allowlist/admin login checks, local model licensing/weights/runtime
+  offline verification, real HEIC/RAW handling, sample throughput and measured
+  storage, GPU provider/region/benchmark/backfill, real Wasabi/B2/Drive storage
+  gate, real `age` backup/restore smoke on VPS and real TLS/domain/reverse
+  proxy remain **PENDING** production gates. Record evidence before go-live;
+  never fabricate a pilot pass.
 - Checklist before full backfill: Workspace/Shared Drive read-only access
   verified; OAuth/allowlist roles tested; local models offline-verified;
   sample benchmark JSON evidence recorded with `gate=GO` (≤ HKD 12,000
@@ -375,17 +440,22 @@ The complete offline acceptance suite for the Drive DAM workflow is run with:
 ./scripts/check_all.sh
 ```
 
-It can be run from any working directory and performs, in order:
+The runner fails fast with clear errors if `ffmpeg`, `ffprobe`, `node` or
+`npm` are unavailable, forces offline HF env and `DRIVE_SYNC_ENABLED=false`,
+can be run from any working directory, and performs in order (without running
+E2E twice):
 
-1. **Backend suite:** `./scripts/test_backend.sh -q` — starts/uses the local
-   pgvector test database, resets only its `google_drive_dam_test` public
-   schema, runs Alembic, and runs all backend pytest tests.
+1. **Backend suite:** `./scripts/test_backend.sh -q
+   --ignore=tests/test_e2e_flow.py` — starts/uses the local pgvector test
+   database, resets only its `google_drive_dam_test` public schema, runs
+   Alembic, and runs all backend pytest tests except the E2E flow.
 2. **Frontend:** from `frontend/`, `npm test -- --run` (Vitest), then
    `npx tsc --noEmit`, then `npm run build`.
 3. **End-to-end acceptance flow:** `./scripts/test_backend.sh
-   tests/test_e2e_flow.py -q` (or `./scripts/e2e_smoke.sh` for this step
-   alone). It exercises the real FastAPI HTTP API against the migrated test
-   database with offline fakes only:
+   tests/test_e2e_flow.py -q -rs` (or `./scripts/e2e_smoke.sh` for this step
+   alone). The runner fails if E2E tests were skipped (e.g. missing
+   ffmpeg/ffprobe) so it cannot report a false green. It exercises the real
+   FastAPI HTTP API against the migrated test database with offline fakes only:
    - fake Google OAuth callback login, allowlist provisioning via `/api/admin/users`,
      role/capability matrix, CSRF enforcement, unapproved/disabled rejection;
    - fake Drive full scan + delta changes and the local worker pipeline with a
@@ -418,11 +488,16 @@ it is not pilot/production evidence. The following still require real staging
 execution and recorded evidence before go-live:
 
 - real Google Workspace/Shared Drive admin access and read-only service/OAuth
-  verification, plus real Google OAuth login/allowlist checks;
-- local model licensing, caption/embedding/face quality, provisioned weights
-  and offline runtime verification (no external AI providers);
+  verification, plus real Google OAuth login, allowlist/admin provisioning and
+  role-matrix checks;
+- local model licensing (CLIP/caption/InsightFace), caption/embedding/face
+  quality, provisioned weights and offline runtime verification (no external
+  AI providers);
+- real HEIC/HEIF and camera RAW decoding/handling validation (base image
+  Pillow does not include a HEIC plugin; HEIC/RAW remain unsupported until a
+  plugin/conversion path is provisioned and verified);
 - real sample throughput and measured index/derived-proxy storage on
-  representative media (including long videos/HEIC/RAW where present);
+  representative media (including long videos);
 - enforcement and measured spend against the hard HKD 12,000 one-time cap and
   the HKD 150–300/month ongoing cost target;
 - VPS sizing/disk monitoring, TLS/domain/reverse proxy, real encrypted `age`

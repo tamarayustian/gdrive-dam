@@ -351,9 +351,12 @@ export function PeoplePage() {
                               {observation.det_score !== null ? (
                                 <span>Detection {observation.det_score.toFixed(2)}</span>
                               ) : null}
-                              {observation.bbox ? (
+                              {Array.isArray(observation.bbox) &&
+                              observation.bbox.length === 4 &&
+                              observation.bbox.every((value) => Number.isFinite(value)) ? (
                                 <span>
-                                  Bounding box {observation.bbox.map((value) => value.toFixed(2)).join(", ")}
+                                  Bounding box [x, y, w, h]{" "}
+                                  {observation.bbox.map((value) => value.toFixed(2)).join(", ")}
                                 </span>
                               ) : null}
                               <span>Item {observation.item_id}</span>

@@ -43,9 +43,12 @@ const activeLink = makeLinkSummary("link-1", {
   download_enabled: true,
   created_at: "2026-04-12T09:30:00+00:00",
   updated_at: "2026-04-13T10:15:00+00:00",
-  created_by: "user-team_member",
-  updated_by: "user-leader",
+  created_by: "11111111-1111-1111-1111-111111111111",
+  created_by_name: "Tess Team",
+  updated_by: "22222222-2222-2222-2222-222222222222",
+  updated_by_name: "Lee Leader",
   last_change_note: "Initial share",
+  unavailable_item_count: 0,
 });
 const disabledLink = makeLinkSummary("link-2", {
   title: "Old Camp",
@@ -75,8 +78,10 @@ describe("LinksPage", () => {
     expect(screen.getByText("Initial share")).toBeInTheDocument();
 
     const activeCard = screen.getByRole("article", { name: /Winter Retreat/i });
-    expect(within(activeCard).getByText(/Created by user-team_member/i)).toBeInTheDocument();
-    expect(within(activeCard).getByText(/Updated by user-leader/i)).toBeInTheDocument();
+    expect(within(activeCard).getByText(/Created by Tess Team/i)).toBeInTheDocument();
+    expect(within(activeCard).getByText(/Updated by Lee Leader/i)).toBeInTheDocument();
+    expect(activeCard.textContent).not.toContain("11111111-1111-1111-1111-111111111111");
+    expect(activeCard.textContent).not.toContain("22222222-2222-2222-2222-222222222222");
     expect(within(activeCard).getByRole("link", { name: /Edit Winter Retreat/i })).toHaveAttribute(
       "href",
       "/links/link-1",
@@ -157,4 +162,31 @@ describe("LinksPage", () => {
     expect(await screen.findByText(/Access restricted/i)).toBeInTheDocument();
     expect(mocks.api.listLinks).not.toHaveBeenCalled();
   });
+  it("shows resolved creator/updater names with safe fallbacks and unavailable hidden counts", async () => {
+    const fallbackLink = makeLinkSummary("link-3", {
+      title: "Trash after share",
+      public_url: "/s/token-trash",
+      item_count: 2,
+      status: "active",
+      download_enabled: true,
+      created_by: "33333333-3333-3333-3333-333333333333",
+      created_by_name: null,
+      updated_by: null,
+      updated_by_name: null,
+      unavailable_item_count: 1,
+      last_change_note: "Item trashed later",
+    });
+    mocks.api.listLinks.mockResolvedValue({ links: [activeLink, fallbackLink] });
+    await renderLinks("team_member");
+    const card = await screen.findByRole("article", { name: /Trash after share/i });
+    expect(within(card).getByText("2 items")).toBeInTheDocument();
+    expect(within(card).getByText(/1 unavailable item hidden/i)).toBeInTheDocument();
+    expect(within(card).getByText(/1 linked item is unavailable and hidden/i)).toBeInTheDocument();
+    expect(within(card).getByText(/Created by 33333333-3333-3333-3333-333333333333/i)).toBeInTheDocument();
+    expect(within(card).getByText(/Updated by unknown/i)).toBeInTheDocument();
+
+    const named = screen.getByRole("article", { name: /Winter Retreat/i });
+    expect(within(named).queryByText(/unavailable/i)).toBeNull();
+  });
+
 });

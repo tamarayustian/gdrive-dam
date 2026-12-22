@@ -48,11 +48,19 @@ npm run build              # builds to app/static/dist (gitignored)
 
 Run the backend on port `8000` alongside `npm run dev`. For production,
 `npm run build` emits `app/static/dist/`; FastAPI serves `/assets/*` from that
-directory and serves `index.html` for `/`, `/login`, `/admin/users`, and
+directory and serves `index.html` for `/`, `/login`, `/admin/users`, `/people`,
+`/entities`, `/history`, `/links`, `/links/new`, `/links/{id}`, and
 `/s/{token}` without shadowing `/api/*`, `/auth/*`, `/healthz`, or docs. If the
 build is missing, those SPA routes return a JSON `404` (`frontend_not_built`)
 rather than crashing the server. Built assets are not committed; run
 `npm run build` as part of deployment.
+
+Public gallery routes (`/s/{token}`) render outside the authenticated app shell:
+the public client uses `credentials: "omit"`, never loads/attaches a CSRF token
+or `/api/auth/me`, and shows only snapshot-scoped gallery/search items, safe
+facets (people, speakers, ministry groups, event tags), pagination/load-more
+(`has_more`), and download controls when the link enables downloads. Links and
+mappings/history pages require the corresponding roles/capabilities.
 
 ## Schema and migrations
 
@@ -78,17 +86,28 @@ Apply migrations to the dev database:
 - `DATABASE_URL` — PostgreSQL SQLAlchemy URL (default local compose DB)
 - `DERIVED_ROOT` — directory for derived thumbnails/proxies (default `derived`)
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
+  (empty/whitespace `GOOGLE_REDIRECT_URI` falls back to the localhost development
+  callback, never an empty URL)
 - `DRIVE_IDS` — watched Drive IDs, comma-separated or JSON list
-- `GOOGLE_SERVICE_ACCOUNT_FILE` — optional service-account JSON path
+- `GOOGLE_SERVICE_ACCOUNT_FILE` — optional service-account JSON path; empty or
+  whitespace means unset so the OAuth access-token fallback can be used
 - `GOOGLE_DRIVE_ACCESS_TOKEN` — optional read-only OAuth access token fallback
 - `DRIVE_POLL_SECONDS` — automatic Drive polling cadence (default `300`)
-- `DRIVE_SYNC_ENABLED` — set `false` to disable background polling
+- `DRIVE_SYNC_ENABLED` — set `false` to disable background polling (test
+  scripts force this so developer shell Drive credentials cannot autostart the
+  loop)
 - `BURST_SHARED_TOKEN`, `SESSION_SECRET` — required in deployment
 - `BURST_SCRATCH_ROOT`, `BURST_POLL_SECONDS`, `BURST_REQUEST_TIMEOUT_SECONDS`,
-  `BURST_API_URL` — burst worker scratch directory/loop/HTTP settings;
+  `BURST_API_URL` — burst worker scratch directory/loop/HTTP settings (empty
+  `BURST_SCRATCH_ROOT` means unset);
   `/internal/burst/*` is enabled only when `BURST_SHARED_TOKEN` is set
   (constant-time `X-Burst-Token` header; lease returns a generated
   `worker_id` required as `X-Burst-Worker-Id` for uploads/complete/fail).
+- `FACE_CLUSTER_SIMILARITY_THRESHOLD=0.6` (cosine similarity, `(0, 1]`),
+  `FACE_CLUSTER_MIN_SCORE=0.6` (`[0, 1]`),
+  `FACE_CLUSTER_MIN_BBOX_FRACTION=0.02` (`[0, 1]`) — quality gates for
+  automatic unnamed candidate face clustering on local embeddings; faces below
+  a gate stay inspectable as observations but are not suggested.
 - `ALLOWED_HOSTS` — optional comma/JSON host allowlist for
   `TrustedHostMiddleware` (empty locally); `BACKUP_DIR`,
   `INDEXING_BUDGET_CAP_HKD=12000`, `MONTHLY_BUDGET_THRESHOLD_HKD=300` — ops
@@ -103,10 +122,10 @@ Apply migrations to the dev database:
   point to a provisioned local InsightFace model pack directory containing
   `.onnx` files (standard `<root>/models/<pack>` layout or direct pack path;
   the exact directory is validated locally before `FaceAnalysis` is created so
-  no model download occurs). Provision model files (and
-  `torch`/`transformers`, optional `insightface`/`Pillow`) in the deployment
-  image before enabling analysis; unit tests use `FakeAnalyzer` and never
-  download weights.
+  no model download occurs). Pillow is installed via project dependencies;
+  provision model files (and `torch`/`transformers`, optional `insightface`)
+  in the deployment image before enabling analysis; unit tests use
+  `FakeAnalyzer` and never download weights.
 - `EMBEDDING_DIM=512`, `FACE_EMBEDDING_DIM=512`, `THUMBNAIL_MAX_PX=480`,
   `PROXY_MAX_HEIGHT=720`
 - `HMCC_VIDEO_FRAME_COUNT=6` (also `VIDEO_FRAME_COUNT`) — evenly spaced video
@@ -141,8 +160,14 @@ Apply migrations to the dev database:
 - `media` — local `MediaProbe` metadata extraction (EXIF `DateTimeOriginal` for
   photos; ffprobe `creation_time` UTC for videos; no mtime guessing),
   `make_thumbnail`, H.264/AAC ≤720p `make_video_proxy`, and deterministic
-  `extract_video_frames`. Requires local `ffprobe`/`ffmpeg` executables and the
-  Pillow package; no network/model downloads occur during processing.
+  `extract_video_frames`. Requires local `ffprobe`/`ffmpeg` executables and
+  Pillow (installed via project dependencies); no network/model downloads occur
+  during processing. Standard Pillow decodes JPEG/PNG/WebP/TIFF/GIF/BMP;
+  `.heic`/`.heif` extensions are recognized for type detection, but real
+  HEIC/HEIF (and camera RAW) decoding is **not** included in the base image and
+  remains a PENDING pilot gate — production HEIC/RAW support needs a validated
+  local plugin/build step (e.g. pillow-heif/libheif) or a documented conversion
+  path before full-library backfill.
 - `pipeline.process_file(item, stream, analyzer, artifact_sink)` — pure
   burst-reusable processing contract: streams the original into a per-job temp
   directory (always removed in `finally`), derives metadata/thumbnail/poster/
@@ -186,13 +211,45 @@ Apply migrations to the dev database:
   embeddings, artifact generation/path checks) and transactional import of
   derived rows under item row/advisory locks; no `ChangeEvent` or audience
   link writes.
-- Deployment/ops: `deploy/Dockerfile`, `deploy/docker-compose.vps.yml`,
-  `deploy/.env.example`, `deploy/ops-runbook.md`, plus
+- `cleanup.cleanup_orphan_artifacts` — safe orphan derived-artifact sweep:
+  sync delete/trash cleans targeted item artifacts after commit, and
+  `DriveSyncLoop.run_once` runs a periodic full sweep after each poll. It
+  deletes only unreferenced generations/legacy files under the derived root
+  while holding the existing generation advisory lock, keeps rows referenced
+  by `media_artifacts`, protects active burst generations, skips locked/
+  concurrent work, logs failures without breaking sync, and never touches
+  originals.
+- Provision the first maintainer/allowlist user with
+  `DATABASE_URL=postgresql+psycopg://... ./scripts/bootstrap_maintainer.py --email maintainer@example.org [--name "Name"] [--role maintainer|leader|team_member|regular_member]`
+  (idempotent by case-insensitive email; active/approved; Google-only, no
+  password options; default role `maintainer`). Later allowlist changes use
+  `/api/admin/users`.
+- Deployment/ops: `deploy/Dockerfile` (uvicorn `--no-access-log`),
+  `deploy/docker-compose.vps.yml` (also `--no-access-log` so public link
+  tokens never appear in app container access logs), `deploy/.env.example`,
+  `deploy/ops-runbook.md`, plus
   `scripts/backup.sh` (age-encrypted `pg_dump` + optional config/derived
   manifest), `scripts/restore_smoke.sh` (temp DB schema/row-count check,
   refuses production targets) and `scripts/benchmark_sample.py --sample N`
   (offline extrapolation and HKD 12,000 one-time / HKD 300 monthly budget
-  gate; estimates only, non-zero refusal). Real Google/GPU/model/restore-smoke
-  production gates remain PENDING until run on staging with witnesses.
+  gate; estimates only, non-zero refusal). Root `.dockerignore` keeps
+  `node_modules`, `.venv`, `.git`, `derived`, `.superpowers`, build output,
+  caches and real `.env*` secrets out of Docker build contexts (template
+  `deploy/.env.example` stays reachable for reference, not copied into the
+  image).
+- `scripts/check_all.sh` is the offline acceptance runner: it fails fast with
+  clear errors unless `ffmpeg`, `ffprobe`, `node` and `npm` are available,
+  forces offline HF env and `DRIVE_SYNC_ENABLED=false`, runs the backend suite
+  (excluding E2E), then frontend Vitest/typecheck/build, then the E2E flow once
+  and fails if E2E tests were skipped.
+- Real production gates remain **PENDING** until executed on staging with
+  witnesses and recorded evidence: real Google Workspace/Shared Drive admin
+  access and read-only service/OAuth verification, real Google OAuth
+  login/allowlist/admin provisioning checks, local model licensing/weights/
+  runtime (CLIP/caption/InsightFace) offline verification, real HEIC/RAW
+  handling, sample throughput and measured index/derived-proxy storage,
+  VPS sizing/disk/TLS/proxy checks, real `age` backup/restore smoke on the VPS,
+  and the GPU sample benchmark/backfill plan within the hard HKD 12,000
+  one-time cap and HKD 150–300/month ongoing cost target.
 
 The local `docker-compose.yml` credentials are for development/testing only.

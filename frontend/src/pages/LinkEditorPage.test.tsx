@@ -46,6 +46,11 @@ const detail = makeLinkDetail("link-1", {
   item_count: 1,
   download_enabled: true,
   last_change_note: "Initial",
+  created_by: "44444444-4444-4444-4444-444444444444",
+  created_by_name: "Mara Maintainer",
+  updated_by: "55555555-5555-5555-5555-555555555555",
+  updated_by_name: "Lee Leader",
+  unavailable_item_count: 0,
 });
 
 beforeEach(() => {
@@ -288,4 +293,55 @@ describe("LinkEditorPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/Select at least one library item/i);
     expect(mocks.api.createLink).not.toHaveBeenCalled();
   });
+  it("shows resolved audit names and hides unavailable snapshot rows with a replacement note", async () => {
+    const detailWithHidden = makeLinkDetail("link-trash", {
+      title: "Trash after link",
+      public_url: "/s/token-trash-edit",
+      item_count: 1,
+      unavailable_item_count: 2,
+      created_by: "66666666-6666-6666-6666-666666666666",
+      created_by_name: "Maya Maker",
+      updated_by: "77777777-7777-7777-7777-777777777777",
+      updated_by_name: "Tess Team",
+      items: [
+        {
+          id: "item-a",
+          name: "Item A",
+          mime: "image/jpeg",
+          media_type: "photo",
+          status: "ready",
+          capture_time: "2026-04-12T09:30:00+00:00",
+        },
+      ],
+    });
+    mocks.api.getLink.mockResolvedValue(detailWithHidden);
+    mocks.api.replaceLinkSelection.mockResolvedValue({ ...detailWithHidden, unavailable_item_count: 0 });
+    const user = userEvent.setup();
+    await renderEditor("link-trash");
+    await screen.findByRole("heading", { name: "Edit audience link" });
+    await screen.findByText("/s/token-trash-edit");
+
+    expect(await screen.findByText(/Created by Maya Maker/i)).toBeInTheDocument();
+    expect(screen.getByText(/Updated by Tess Team/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("66666666-6666-6666-6666-666666666666");
+    expect(document.body.textContent).not.toContain("77777777-7777-7777-7777-777777777777");
+
+    const snapshot = await screen.findByRole("region", { name: "Snapshot items" });
+    expect(within(snapshot).getByText("Item A")).toBeInTheDocument();
+    expect(within(snapshot).getByText(/2 linked snapshot items are unavailable/i)).toBeInTheDocument();
+    expect(within(snapshot).getByText(/Saving the snapshot replaces the selection with the ready items/i)).toBeInTheDocument();
+    expect(within(snapshot).queryByText(/Item B/i)).toBeNull();
+    expect(within(snapshot).getAllByRole("listitem")).toHaveLength(1);
+
+    const picker = screen.getByRole("region", { name: "Library items" });
+    await user.click(await within(picker).findByLabelText("Select Item B"));
+    await user.click(screen.getByRole("button", { name: "Save snapshot" }));
+    await waitFor(() =>
+      expect(mocks.api.replaceLinkSelection).toHaveBeenCalledWith("link-trash", {
+        item_ids: ["item-a", "item-b"],
+      }),
+    );
+    expect(mocks.api.createLink).not.toHaveBeenCalled();
+  });
+
 });

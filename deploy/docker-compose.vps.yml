@@ -36,6 +36,9 @@ x-app-environment: &app-environment
   MODEL_DEVICE: ${MODEL_DEVICE:-cpu}
   EMBEDDING_DIM: ${EMBEDDING_DIM:-512}
   FACE_EMBEDDING_DIM: ${FACE_EMBEDDING_DIM:-512}
+  FACE_CLUSTER_SIMILARITY_THRESHOLD: ${FACE_CLUSTER_SIMILARITY_THRESHOLD:-0.6}
+  FACE_CLUSTER_MIN_SCORE: ${FACE_CLUSTER_MIN_SCORE:-0.6}
+  FACE_CLUSTER_MIN_BBOX_FRACTION: ${FACE_CLUSTER_MIN_BBOX_FRACTION:-0.02}
   THUMBNAIL_MAX_PX: ${THUMBNAIL_MAX_PX:-480}
   PROXY_MAX_HEIGHT: ${PROXY_MAX_HEIGHT:-720}
   HMCC_VIDEO_FRAME_COUNT: ${HMCC_VIDEO_FRAME_COUNT:-6}
@@ -99,7 +102,7 @@ services:
       - -c
       - >-
         alembic upgrade head &&
-        exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --no-access-log
     ports:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     volumes: *app-volumes

@@ -83,5 +83,8 @@ test_engine.dispose()
 PY
 
 export DATABASE_URL="$TEST_DATABASE_URL"
+# Test isolation: never autostart the background Drive sync loop from a
+# developer shell's GOOGLE_SERVICE_ACCOUNT_FILE/GOOGLE_DRIVE_ACCESS_TOKEN.
+export DRIVE_SYNC_ENABLED=false
 .venv/bin/alembic upgrade head
 .venv/bin/python -m pytest "$@"

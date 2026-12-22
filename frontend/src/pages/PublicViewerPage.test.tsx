@@ -28,6 +28,13 @@ const video = makePublicItem("item-b", "Worship set", TOKEN, {
   duration_s: 95,
 });
 
+const defaultFacets = {
+  people: [],
+  speakers: [],
+  ministry_groups: [],
+  event_tags: [],
+};
+
 function publicPage(overrides: Record<string, unknown> = {}) {
   return {
     title: "Winter Retreat",
@@ -36,6 +43,7 @@ function publicPage(overrides: Record<string, unknown> = {}) {
     page: 1,
     per_page: 48,
     has_more: false,
+    facets: defaultFacets,
     items: [photo, video],
     ...overrides,
   };
@@ -222,4 +230,137 @@ describe("PublicViewerPage", () => {
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { name: "Winter Retreat" })).toBeInTheDocument();
   });
+  it("renders safe facet filters and forwards every public search field", async () => {
+    mocks.api.getPublicLink.mockResolvedValue(
+      publicPage({
+        facets: {
+          people: [{ id: "person-1", name: "Alice Tan", label: "Alice Tan" }],
+          speakers: [{ id: "speaker-1", name: "Pastor Chan", label: "Pastor Chan" }],
+          ministry_groups: [{ id: "group-1", name: "Worship", label: "Worship" }],
+          event_tags: ["Baptism", "Winter Retreat"],
+        },
+      }),
+    );
+    mocks.api.searchPublicLink.mockResolvedValue({
+      items: [photo],
+      total: 1,
+      page: 1,
+      per_page: 48,
+      has_more: false,
+    });
+    const user = userEvent.setup();
+    render(<PublicViewerPage token={TOKEN} />);
+    await screen.findByRole("heading", { name: "Winter Retreat" });
+
+    await user.type(screen.getByLabelText("Search this gallery"), "grace");
+    await user.selectOptions(screen.getByLabelText("Person"), "person-1");
+    await user.selectOptions(screen.getByLabelText("Speaker"), "speaker-1");
+    await user.selectOptions(screen.getByLabelText("Ministry group"), "group-1");
+    await user.click(screen.getByLabelText("Baptism"));
+    await user.click(screen.getByLabelText("Winter Retreat"));
+    await user.selectOptions(screen.getByLabelText("Media type"), "video");
+    await user.click(screen.getByRole("button", { name: "Search gallery" }));
+
+    expect(mocks.api.searchPublicLink).toHaveBeenCalledWith(
+      TOKEN,
+      {
+        q: "grace",
+        person_ids: ["person-1"],
+        speaker_ids: ["speaker-1"],
+        ministry_group_ids: ["group-1"],
+        event_tags: ["Baptism", "Winter Retreat"],
+        media_type: "video",
+        page: 1,
+        per_page: 48,
+      },
+      expect.anything(),
+    );
+    expect(mocks.api.search).not.toHaveBeenCalled();
+    expect(mocks.apiFetch).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain(TOKEN);
+    expect(screen.queryByRole("button", { name: /Sign out/i })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Sign in/i })).toBeNull();
+    expect(screen.queryByRole("link", { name: /^Library$/i })).toBeNull();
+    expect(await screen.findByText("Baptism wide")).toBeInTheDocument();
+  });
+
+  it("loads more public gallery pages instead of silently truncating at 48", async () => {
+    const secondPhoto = makePublicItem("item-c", "Second page photo", TOKEN);
+    mocks.api.getPublicLink
+      .mockResolvedValueOnce(
+        publicPage({ total: 60, has_more: true, items: [photo, video] }),
+      )
+      .mockResolvedValueOnce(
+        publicPage({
+          total: 60,
+          page: 2,
+          has_more: false,
+          items: [secondPhoto],
+        }),
+      );
+    const user = userEvent.setup();
+    render(<PublicViewerPage token={TOKEN} />);
+    await screen.findByRole("heading", { name: "Winter Retreat" });
+    await screen.findByText("Baptism wide");
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(mocks.api.getPublicLink).toHaveBeenLastCalledWith(
+        TOKEN,
+        2,
+        48,
+        expect.anything(),
+      ),
+    );
+    expect(await screen.findByText("Second page photo")).toBeInTheDocument();
+    expect(screen.getByText("Baptism wide")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("loads more public search results with applied filters and pagination", async () => {
+    const nextPageItem = makePublicItem("item-d", "Second search page", TOKEN);
+    mocks.api.searchPublicLink
+      .mockResolvedValueOnce({
+        items: [photo],
+        total: 60,
+        page: 1,
+        per_page: 48,
+        has_more: true,
+      })
+      .mockResolvedValueOnce({
+        items: [nextPageItem],
+        total: 60,
+        page: 2,
+        per_page: 48,
+        has_more: false,
+      });
+    const user = userEvent.setup();
+    render(<PublicViewerPage token={TOKEN} />);
+    await screen.findByRole("heading", { name: "Winter Retreat" });
+    await screen.findByText("Baptism wide");
+
+    await user.type(screen.getByLabelText("Search this gallery"), "baptism");
+    await user.click(screen.getByRole("button", { name: "Search gallery" }));
+    await waitFor(() =>
+      expect(mocks.api.searchPublicLink).toHaveBeenCalledTimes(1),
+    );
+    expect(mocks.api.searchPublicLink).toHaveBeenLastCalledWith(
+      TOKEN,
+      { q: "baptism", page: 1, per_page: 48 },
+      expect.anything(),
+    );
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(mocks.api.searchPublicLink).toHaveBeenCalledTimes(2),
+    );
+    expect(mocks.api.searchPublicLink).toHaveBeenLastCalledWith(
+      TOKEN,
+      { q: "baptism", page: 2, per_page: 48 },
+      expect.anything(),
+    );
+    expect(await screen.findByText("Second search page")).toBeInTheDocument();
+    expect(screen.getByText("Baptism wide")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
 });
