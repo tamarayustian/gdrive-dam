@@ -392,8 +392,21 @@ class SearchService:
         self.db = db
         self.analyzer = analyzer
 
-    def search(self, query: SearchQuery, actor: User) -> SearchPage:
-        require_capability("use_library", actor)
+    def search(self, query: SearchQuery, actor: User | None = None) -> SearchPage:
+        if actor is None:
+            # The token-scoped public viewer has no user session. Unscoped
+            # anonymous searches are never allowed; a hard scope (including an
+            # empty set) must be supplied by the trusted caller.
+            if query.scope_item_ids is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "forbidden",
+                        "message": "Missing required capability: use_library",
+                    },
+                )
+        else:
+            require_capability("use_library", actor)
 
         if query.scope_item_ids is not None and not query.scope_item_ids:
             return SearchPage(
@@ -991,6 +1004,178 @@ def serialize_search_page(db: Session, page: SearchPage) -> dict[str, Any]:
     }
 
 
+def _public_item_urls(
+    item: DriveItem, public_base: str, download_enabled: bool
+) -> dict[str, str | None]:
+    base = f"{public_base}/items/{item.id}"
+    return {
+        "thumbnail_url": f"{base}/thumbnail",
+        "stream_url": f"{base}/stream",
+        "download_url": f"{base}/download" if download_enabled else None,
+    }
+
+
+def _public_item_payload(
+    item: DriveItem,
+    context: ItemViewContext,
+    *,
+    public_base: str,
+    download_enabled: bool,
+) -> dict[str, Any]:
+    tags, people, speakers, groups, events = _resolved_tag_entries(context, item.id)
+    return {
+        "id": str(item.id),
+        "name": item.name,
+        "mime": item.mime,
+        "media_type": item.media_type,
+        "capture_time": item.capture_time.isoformat() if item.capture_time else None,
+        "duration_s": _item_duration(context, item.id),
+        **_public_item_urls(item, public_base, download_enabled),
+        "tags": tags,
+        "people": sorted(people),
+        "speakers": sorted(speakers),
+        "groups": sorted(groups),
+        "events": sorted(events),
+    }
+
+
+def serialize_public_items(
+    db: Session,
+    items: list[DriveItem],
+    *,
+    public_base: str,
+    download_enabled: bool,
+) -> list[dict[str, Any]]:
+    context = build_item_context(db, items, with_faces=True)
+    return [
+        _public_item_payload(
+            item,
+            context,
+            public_base=public_base,
+            download_enabled=download_enabled,
+        )
+        for item in items
+    ]
+
+
+def serialize_public_search_page(
+    db: Session,
+    page: SearchPage,
+    *,
+    public_base: str,
+    download_enabled: bool,
+) -> dict[str, Any]:
+    items = [hit.item for hit in page.items]
+    context = build_item_context(db, items, with_faces=True)
+    serialized_items: list[dict[str, Any]] = []
+    for hit in page.items:
+        payload = _public_item_payload(
+            hit.item,
+            context,
+            public_base=public_base,
+            download_enabled=download_enabled,
+        )
+        safe_tag_labels = {tag["label"] for tag in payload["tags"]}
+        payload.update(
+            {
+                "score": hit.score,
+                "matched_description": hit.matched_description,
+                "matched_frame_time_s": hit.matched_frame_time_s,
+                "matched_tags": [
+                    label for label in hit.matched_tags if label in safe_tag_labels
+                ],
+            }
+        )
+        serialized_items.append(payload)
+    return {
+        "items": serialized_items,
+        "total": page.total,
+        "page": page.page,
+        "per_page": page.per_page,
+    }
+
+
+def serialize_public_item_detail(
+    db: Session,
+    item: DriveItem,
+    *,
+    public_base: str,
+    download_enabled: bool,
+) -> dict[str, Any]:
+    context = build_item_context(db, [item], with_faces=True)
+    payload = _public_item_payload(
+        item,
+        context,
+        public_base=public_base,
+        download_enabled=download_enabled,
+    )
+    annotations = db.scalars(
+        select(AutoAnnotation)
+        .where(AutoAnnotation.item_id == item.id)
+        .order_by(
+            nulls_last(AutoAnnotation.segment_start_s.asc()),
+            AutoAnnotation.id.asc(),
+        )
+    ).all()
+    base = f"{public_base}/items/{item.id}"
+    payload.update(
+        {
+            "size_bytes": item.size_bytes,
+            "capture_time_source": item.capture_time_source,
+            "created_time": item.created_time.isoformat()
+            if item.created_time
+            else None,
+            "modified_time": item.modified_time.isoformat()
+            if item.modified_time
+            else None,
+            "indexed_at": item.indexed_at.isoformat() if item.indexed_at else None,
+            "annotations": [
+                {
+                    "id": str(annotation.id),
+                    "description": annotation.description,
+                    "segment_start_s": annotation.segment_start_s,
+                    "segment_end_s": annotation.segment_end_s,
+                    "model": annotation.model,
+                    "prompt_version": annotation.prompt_version,
+                    "advisory": True,
+                }
+                for annotation in annotations
+            ],
+            "faces": [
+                {
+                    "id": str(observation.id),
+                    "frame_time_s": observation.frame_time_s,
+                    "bbox": observation.bbox_json,
+                    "det_score": observation.det_score,
+                    "model": observation.model,
+                    "cluster_status": cluster.status if cluster is not None else None,
+                    "confirmed_person": _confirmed_face_name(context, cluster),
+                }
+                for observation, cluster in context.faces.get(item.id, [])
+            ],
+            "artifacts": [
+                {
+                    "kind": artifact.kind,
+                    "width": artifact.width,
+                    "height": artifact.height,
+                    "duration_s": artifact.duration_s,
+                    "frame_time_s": artifact.frame_time_s,
+                    "model_version": artifact.model_version,
+                    "url": (
+                        f"{base}/thumbnail"
+                        if artifact.kind in {"thumbnail", "poster"}
+                        else f"{base}/stream"
+                        if artifact.kind == "video_proxy"
+                        else None
+                    ),
+                }
+                for artifact in context.artifacts.get(item.id, [])
+            ],
+        }
+    )
+    return payload
+
+
 __all__ = [
     "ItemViewContext",
     "SearchHit",
@@ -1001,5 +1186,8 @@ __all__ = [
     "build_item_context",
     "serialize_item",
     "serialize_item_detail",
+    "serialize_public_item_detail",
+    "serialize_public_items",
+    "serialize_public_search_page",
     "serialize_search_page",
 ]
