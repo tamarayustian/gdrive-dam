@@ -366,3 +366,65 @@ used: models run locally on the rented burst host.
   daily encrypted backup + restore smoke passed with real `age`/temp DB;
   secrets rotated/protected; links/token logging masked; burst teardown plan
   approved; actual costs reported.
+
+## 11. Offline acceptance verification (local/CI)
+
+The complete offline acceptance suite for the Drive DAM workflow is run with:
+
+```bash
+./scripts/check_all.sh
+```
+
+It can be run from any working directory and performs, in order:
+
+1. **Backend suite:** `./scripts/test_backend.sh -q` — starts/uses the local
+   pgvector test database, resets only its `google_drive_dam_test` public
+   schema, runs Alembic, and runs all backend pytest tests.
+2. **Frontend:** from `frontend/`, `npm test -- --run` (Vitest), then
+   `npx tsc --noEmit`, then `npm run build`.
+3. **End-to-end acceptance flow:** `./scripts/test_backend.sh
+   tests/test_e2e_flow.py -q` (or `./scripts/e2e_smoke.sh` for this step
+   alone). It exercises the real FastAPI HTTP API against the migrated test
+   database with offline fakes only:
+   - fake Google OAuth callback login, allowlist provisioning via `/api/admin/users`,
+     role/capability matrix, CSRF enforcement, unapproved/disabled rejection;
+   - fake Drive full scan + delta changes and the local worker pipeline with a
+     deterministic offline analyzer: automatic captions/embeddings/faces with
+     no manual tags, natural-language search, new-upload auto-indexing,
+     trash/delete removal, and assertion that no original bytes/filenames are
+     persisted under `DERIVED_ROOT` (derived kinds only);
+   - approved regular member whole-library search/read, bulk event/action/person
+     tags, speaker/group mappings, person/group merges, immediate team search
+     visibility, and denied link/admin/undo/system capabilities;
+   - team tags/mappings kept separate from audience-link snapshots, snapshot
+     stability across tag edits/replacements/new uploads, disable/re-enable
+     preserving token/snapshot/settings, and unauthenticated token-scoped
+     public gallery/search/detail/stream/thumbnail/download with the download
+     toggle, uniform unavailable 404s and no library-wide leaks;
+   - history/undo of one bulk tag action, later-change 409 conflicts, merge
+     undo restoring mapping in search, history before/after/actor fields,
+     absence of link/system/index mutations from history, and regular-member
+     read-only history.
+
+The run is offline: tests use fake OAuth/Drive/analyzer implementations,
+synthetic JPEG/MP4 media generated locally with ffmpeg, and no external
+network, credentials, model downloads or GPU. The test database is reset and
+each test truncates its rows; the dev/demo database `google_drive_dam` is not
+touched by these checks.
+
+**Production gates remain PENDING after an offline pass.** Passing
+`./scripts/check_all.sh` proves repository wiring and offline behavior only;
+it is not pilot/production evidence. The following still require real staging
+execution and recorded evidence before go-live:
+
+- real Google Workspace/Shared Drive admin access and read-only service/OAuth
+  verification, plus real Google OAuth login/allowlist checks;
+- local model licensing, caption/embedding/face quality, provisioned weights
+  and offline runtime verification (no external AI providers);
+- real sample throughput and measured index/derived-proxy storage on
+  representative media (including long videos/HEIC/RAW where present);
+- enforcement and measured spend against the hard HKD 12,000 one-time cap and
+  the HKD 150–300/month ongoing cost target;
+- VPS sizing/disk monitoring, TLS/domain/reverse proxy, real encrypted `age`
+  backup/restore smoke, and the approved GPU burst provider/region/pricing/
+  teardown plan (temporary GPU destroyed after backfill).
