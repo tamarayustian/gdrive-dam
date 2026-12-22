@@ -512,6 +512,227 @@ def test_entity_tags_require_active_matching_entity_and_use_canonical_label(
     assert ("ministry_group", "Worship Team", group.id) in tags_by_key(db_session, item)
 
 
+def test_renamed_entity_tag_remove_by_id_works_and_links_untouched(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    item = make_item(db_session)
+    alice = make_entity(db_session, "person", "Alice")
+    make_link(db_session, regular_member, [item])
+    before_links = all_link_snapshot(db_session)
+
+    apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )
+    alice.name = "Alice Wong"
+    db_session.flush()
+
+    events = apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[],
+        remove=[TagOp(kind="person", entity_id=alice.id)],
+    )
+    assert len(events) == 1
+    event = events[0]
+    assert event.scope == "tags"
+    assert tags_for_item(db_session, item) == []
+    assert event.before_json is not None and event.after_json is not None
+    before_tags = event.before_json["items"][str(item.id)]
+    assert len(before_tags) == 1
+    assert before_tags[0]["label"] == "Alice"  # stored legacy label
+    assert before_tags[0]["entity_id"] == str(alice.id)
+    assert event.after_json["items"][str(item.id)] == []
+    assert event.scope_json["payload"]["removed"] == before_tags
+    assert all_link_snapshot(db_session) == before_links
+
+
+def test_renamed_entity_add_reconciles_label_without_duplicate(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    item = make_item(db_session)
+    alice = make_entity(db_session, "person", "Alice")
+    make_link(db_session, regular_member, [item])
+    before_links = all_link_snapshot(db_session)
+    apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )
+    original_tag = tags_for_item(db_session, item)[0]
+    alice.name = "Alice Wong"
+    db_session.flush()
+
+    events = apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )
+    assert len(events) == 1
+    event = events[0]
+    tags = tags_for_item(db_session, item)
+    assert len(tags) == 1
+    assert tags[0].id == original_tag.id
+    assert tags[0].label == "Alice Wong"
+    assert tags[0].entity_id == alice.id
+    assert event.before_json is not None and event.after_json is not None
+    assert event.before_json["items"][str(item.id)][0]["label"] == "Alice"
+    assert event.after_json["items"][str(item.id)][0]["label"] == "Alice Wong"
+    payload = event.scope_json["payload"]
+    assert payload["added"] == []
+    assert payload["removed"] == []
+    assert payload["updated"] == [
+        {
+            "before": {
+                "id": str(original_tag.id),
+                "item_id": str(item.id),
+                "kind": "person",
+                "label": "Alice",
+                "entity_id": str(alice.id),
+            },
+            "after": {
+                "id": str(original_tag.id),
+                "item_id": str(item.id),
+                "kind": "person",
+                "label": "Alice Wong",
+                "entity_id": str(alice.id),
+            },
+        }
+    ]
+    assert all_link_snapshot(db_session) == before_links
+
+    # Search still resolves the entity tag immediately after reconciliation.
+    hits = SearchService(db_session, FakeAnalyzer()).search(
+        SearchQuery(person_ids=[alice.id]), actor=regular_member
+    )
+    assert [hit.item.id for hit in hits.items] == [item.id]
+
+    # A repeated add is a pure idempotent no-op and still records one event.
+    again = apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )
+    assert len(again) == 1
+    assert len(tags_for_item(db_session, item)) == 1
+    assert again[0].scope_json["payload"]["added"] == []
+    assert again[0].scope_json["payload"]["updated"] == []
+
+
+def test_merged_entity_tag_remove_by_id_works_but_add_rejected(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    item = make_item(db_session)
+    source = make_entity(db_session, "person", "Old Bob")
+    target = make_entity(db_session, "person", "Bob")
+    apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=source.id)],
+        remove=[],
+    )
+    source.status = "merged"
+    source.merged_into_id = target.id
+    db_session.flush()
+
+    # Removing a tag for a now-merged/inactive entity still works by id.
+    removed = apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[],
+        remove=[TagOp(kind="person", entity_id=source.id)],
+    )
+    assert len(removed) == 1
+    assert tags_for_item(db_session, item) == []
+    assert removed[0].scope_json["payload"]["removed"][0]["label"] == "Old Bob"
+    assert removed[0].scope_json["payload"]["removed"][0]["entity_id"] == str(source.id)
+
+    # Adding by a merged entity id is still a clear validation error.
+    events_before = len(change_events(db_session))
+    with pytest.raises(TagValidationError):
+        apply_tags(
+            db_session,
+            regular_member,
+            [item.id],
+            add=[TagOp(kind="person", entity_id=source.id)],
+            remove=[],
+        )
+    assert tags_for_item(db_session, item) == []
+    assert len(change_events(db_session)) == events_before
+
+    # The canonical active target remains addable.
+    apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=target.id)],
+        remove=[],
+    )
+    assert tags_by_key(db_session, item) == {("person", "Bob", target.id)}
+
+
+def test_entity_add_reconciles_legacy_duplicate_rows_for_same_entity(
+    db_session: Session,
+    regular_member: User,
+) -> None:
+    item = make_item(db_session)
+    alice = make_entity(db_session, "person", "Alice")
+    old_row = ItemTag(
+        item_id=item.id, kind="person", label="Old Alice", entity_id=alice.id
+    )
+    canonical_row = ItemTag(
+        item_id=item.id, kind="person", label="Alice", entity_id=alice.id
+    )
+    db_session.add_all([old_row, canonical_row])
+    db_session.flush()
+
+    events = apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )
+    assert len(events) == 1
+    event = events[0]
+    tags = tags_for_item(db_session, item)
+    assert len(tags) == 1
+    assert tags[0].id == canonical_row.id
+    assert tags[0].label == "Alice"
+    assert len(event.before_json["items"][str(item.id)]) == 2
+    assert len(event.after_json["items"][str(item.id)]) == 1
+    assert [entry["id"] for entry in event.scope_json["payload"]["removed"]] == [
+        str(old_row.id)
+    ]
+    assert event.scope_json["payload"]["added"] == []
+    assert event.scope_json["payload"]["updated"] == []
+
+    # And removing by id is no longer ambiguous.
+    apply_tags(
+        db_session,
+        regular_member,
+        [item.id],
+        add=[],
+        remove=[TagOp(kind="person", entity_id=alice.id)],
+    )
+    assert tags_for_item(db_session, item) == []
+
+
 def test_unicode_and_edge_trimmed_labels_are_preserved(
     db_session: Session,
     regular_member: User,
@@ -690,6 +911,13 @@ def test_list_tags_facets(db_session: Session, regular_member: User) -> None:
     assert all(isinstance(facet, TagFacet) for facet in facets)
     # Unbound-style shorthand also works and returns the same result.
     assert TagService.list_tags(db_session) == facets
+    event_only = TagService(db_session).list_tags(kind="event")
+    assert [(facet.kind, facet.label) for facet in event_only] == [
+        ("event", "Sunday Celebration")
+    ]
+    assert TagService.list_tags(db_session, kind="event") == event_only
+    with pytest.raises(TagValidationError):
+        TagService(db_session).list_tags(kind="not_a_kind")
     keyed = {(facet.kind, facet.label, facet.entity_id): facet for facet in facets}
     event_facet = keyed[("event", "Sunday Celebration", None)]
     assert event_facet.item_count == 2
@@ -1103,6 +1331,41 @@ def test_tags_api_lists_facets_and_search_immediately_finds_tagged_item(
     assert client.get("/api/tags").status_code == 200
     client.cookies.clear()
     assert client.get("/api/tags").status_code == 401
+
+
+def test_tags_api_kind_filter_and_validation(
+    client: TestClient,
+    login_as: Any,
+    db_session: Session,
+) -> None:
+    session = login_as("regular_member")
+    item = make_item(db_session)
+    response = client.post(
+        "/api/tags/bulk",
+        json={
+            "item_ids": [str(item.id)],
+            "add": [
+                {"kind": "event", "label": "Sunday Celebration"},
+                {"kind": "action", "label": "baptism"},
+            ],
+            "remove": [],
+        },
+        headers=session.csrf_headers,
+    )
+    assert response.status_code == 200, response.text
+
+    event_facets = client.get("/api/tags", params={"kind": "event"})
+    assert event_facets.status_code == 200, event_facets.text
+    assert event_facets.json()["tags"] == [
+        {
+            "kind": "event",
+            "label": "Sunday Celebration",
+            "entity_id": None,
+            "item_count": 1,
+        }
+    ]
+    invalid = client.get("/api/tags", params={"kind": "not_a_kind"})
+    assert invalid.status_code == 422
 
 
 def test_bulk_tags_api_entity_ops_and_unicode(

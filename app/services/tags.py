@@ -105,7 +105,7 @@ class TagOp:
     :func:`apply_tags` and receive a uniform :class:`TagValidationError`.
     """
 
-    kind: str
+    kind: TagKind | ItemTagKind
     label: str | None = None
     entity_id: uuid.UUID | None = None
 
@@ -113,12 +113,18 @@ class TagOp:
 @dataclass(frozen=True)
 class _NormalizedTagOp:
     kind: str
-    label: str
+    label: str | None
     entity_id: uuid.UUID | None
+    is_entity: bool = False
 
     @property
-    def key(self) -> tuple[str, str, uuid.UUID | None]:
-        return (self.kind, self.label, self.entity_id)
+    def key(self) -> tuple[Any, ...]:
+        # Descriptor tags are keyed by (kind, label); entity tags are keyed
+        # semantically by (kind, entity_id) so stored labels can drift/rename
+        # without creating duplicates or making removal impossible.
+        if self.is_entity:
+            return ("entity", self.kind, self.entity_id)
+        return ("label", self.kind, self.label)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -200,7 +206,7 @@ def _validate_op_shape(op: Any, *, field: str) -> tuple[str, str | None, uuid.UU
 
 
 def _normalize_ops(
-    db: Session, ops: Any, *, field: str
+    db: Session, ops: Any, *, field: str, is_remove: bool = False
 ) -> list[_NormalizedTagOp]:
     raw_ops = _coerce_sequence(ops, field=field)
     staged: list[tuple[str, str | None, uuid.UUID | None]] = [
@@ -216,34 +222,63 @@ def _normalize_ops(
             entities[entity.id] = entity
 
     normalized: list[_NormalizedTagOp] = []
-    seen: set[tuple[str, str, uuid.UUID | None]] = set()
+    seen: set[tuple[Any, ...]] = set()
     for kind, label, entity_id in staged:
         if kind in ENTITY_KINDS:
             assert entity_id is not None
             entity = entities.get(entity_id)
             if entity is None:
                 raise TagValidationError(f"{kind} entity not found: {entity_id}")
-            if entity.status != EntityStatus.active.value:
-                raise TagValidationError(
-                    f"{kind} entity is not active: {entity_id}"
-                )
             if entity.kind != kind:
                 raise TagValidationError(
                     f"entity {entity_id} has kind {entity.kind!r}, expected {kind!r}"
                 )
             canonical = entity.name.strip() if isinstance(entity.name, str) else ""
-            if not canonical:
-                raise TagValidationError(
-                    f"{kind} entity has no canonical name: {entity_id}"
+            if is_remove:
+                # Removal still accepts merged/inactive entities and matches
+                # existing rows by (kind, entity_id), ignoring stored label.
+                # Keep a safe informational label for the event payload.
+                if (
+                    not canonical
+                    or "\x00" in canonical
+                    or len(canonical) > MAX_LABEL_LENGTH
+                ):
+                    canonical = None
+                norm = _NormalizedTagOp(
+                    kind=kind,
+                    label=canonical,
+                    entity_id=entity_id,
+                    is_entity=True,
                 )
-            if len(canonical) > MAX_LABEL_LENGTH:
-                raise TagValidationError(
-                    f"{kind} entity name must be at most {MAX_LABEL_LENGTH} characters"
+            else:
+                if entity.status != EntityStatus.active.value:
+                    raise TagValidationError(
+                        f"{kind} entity is not active: {entity_id}"
+                    )
+                if not canonical:
+                    raise TagValidationError(
+                        f"{kind} entity has no canonical name: {entity_id}"
+                    )
+                if "\x00" in canonical:
+                    raise TagValidationError(
+                        f"{kind} entity name must not contain NUL bytes: {entity_id}"
+                    )
+                if len(canonical) > MAX_LABEL_LENGTH:
+                    raise TagValidationError(
+                        f"{kind} entity name must be at most "
+                        f"{MAX_LABEL_LENGTH} characters: {entity_id}"
+                    )
+                norm = _NormalizedTagOp(
+                    kind=kind,
+                    label=canonical,
+                    entity_id=entity_id,
+                    is_entity=True,
                 )
-            norm = _NormalizedTagOp(kind=kind, label=canonical, entity_id=entity_id)
         else:
             assert label is not None
-            norm = _NormalizedTagOp(kind=kind, label=label, entity_id=None)
+            norm = _NormalizedTagOp(
+                kind=kind, label=label, entity_id=None, is_entity=False
+            )
         if norm.key in seen:
             continue
         seen.add(norm.key)
@@ -358,8 +393,8 @@ def apply_tags(
             seen_item_ids.add(item_id)
             normalized_item_ids.append(item_id)
 
-    normalized_add = _normalize_ops(db, add, field="add")
-    normalized_remove = _normalize_ops(db, remove, field="remove")
+    normalized_add = _normalize_ops(db, add, field="add", is_remove=False)
+    normalized_remove = _normalize_ops(db, remove, field="remove", is_remove=True)
     if not normalized_add and not normalized_remove:
         raise TagValidationError("at least one add or remove operation is required")
 
@@ -376,42 +411,111 @@ def apply_tags(
     to_remove: list[ItemTag] = []
     removed_snapshots: list[dict[str, Any]] = []
     new_tags: list[ItemTag] = []
+    pending_relabels: list[tuple[ItemTag, str, dict[str, Any]]] = []
+    item_tags: dict[uuid.UUID, list[ItemTag]] = {
+        item_id: list(existing.get(item_id, []))
+        for item_id in normalized_item_ids
+    }
+
     for item_id in normalized_item_ids:
         item = items[item_id]
-        item_existing = existing.get(item_id, [])
-        by_key = {
-            (tag.kind, tag.label, tag.entity_id): tag for tag in item_existing
-        }
-        for op in normalized_remove:
-            tag = by_key.pop(op.key, None)
-            if tag is None:
-                continue
-            removed_snapshots.append(_tag_snapshot(tag))
-            to_remove.append(tag)
-        for op in normalized_add:
-            if op.key in by_key:
-                continue
-            tag = ItemTag(
-                item_id=item.id,
-                kind=op.kind,
-                label=op.label,
-                entity_id=op.entity_id,
-                created_by_id=actor.id,
-            )
-            by_key[op.key] = tag
-            new_tags.append(tag)
+        tags_list = item_tags[item_id]
 
+        for op in normalized_remove:
+            if op.is_entity:
+                matches = [
+                    tag
+                    for tag in tags_list
+                    if tag.kind == op.kind and tag.entity_id == op.entity_id
+                ]
+            else:
+                matches = [
+                    tag
+                    for tag in tags_list
+                    if tag.kind == op.kind
+                    and tag.entity_id is None
+                    and tag.label == op.label
+                ]
+            for tag in matches:
+                tags_list.remove(tag)
+                removed_snapshots.append(_tag_snapshot(tag))
+                to_remove.append(tag)
+
+        for op in normalized_add:
+            assert op.label is not None
+            if op.is_entity:
+                matches = [
+                    tag
+                    for tag in tags_list
+                    if tag.kind == op.kind and tag.entity_id == op.entity_id
+                ]
+                if not matches:
+                    tag = ItemTag(
+                        item_id=item.id,
+                        kind=op.kind,
+                        label=op.label,
+                        entity_id=op.entity_id,
+                        created_by_id=actor.id,
+                    )
+                    tags_list.append(tag)
+                    new_tags.append(tag)
+                    continue
+                # Keep at most one row per (item, kind, entity_id): prefer a
+                # row already carrying the canonical label, delete any legacy
+                # duplicate-label rows, then reconcile the kept label.
+                keep = next(
+                    (tag for tag in matches if tag.label == op.label), matches[0]
+                )
+                for tag in matches:
+                    if tag is keep:
+                        continue
+                    tags_list.remove(tag)
+                    removed_snapshots.append(_tag_snapshot(tag))
+                    to_remove.append(tag)
+                if keep.label != op.label:
+                    pending_relabels.append(
+                        (keep, op.label, _tag_snapshot(keep))
+                    )
+            else:
+                exists = any(
+                    tag.kind == op.kind
+                    and tag.entity_id is None
+                    and tag.label == op.label
+                    for tag in tags_list
+                )
+                if exists:
+                    continue
+                tag = ItemTag(
+                    item_id=item.id,
+                    kind=op.kind,
+                    label=op.label,
+                    entity_id=None,
+                    created_by_id=actor.id,
+                )
+                tags_list.append(tag)
+                new_tags.append(tag)
+
+    # Delete first and flush so a relabel to the canonical name cannot collide
+    # with a redundant legacy duplicate row for the same entity in the same
+    # unique-index flush batch.
     if to_remove:
         for tag in to_remove:
             db.delete(tag)
+        db.flush()
+    for tag, new_label, _ in pending_relabels:
+        tag.label = new_label
     if new_tags:
         db.add_all(new_tags)
-    if to_remove or new_tags:
+    if pending_relabels or new_tags:
         db.flush()
 
     after_tags = _load_tags_by_item(db, normalized_item_ids)
     after = _tags_snapshot(after_tags, normalized_item_ids)
     added_snapshots = [_tag_snapshot(tag) for tag in new_tags]
+    updated_snapshots = [
+        {"before": before_snapshot, "after": _tag_snapshot(tag)}
+        for tag, _, before_snapshot in pending_relabels
+    ]
 
     payload = {
         "item_ids": [str(item_id) for item_id in normalized_item_ids],
@@ -419,6 +523,7 @@ def apply_tags(
         "remove": [op.as_dict() for op in normalized_remove],
         "added": added_snapshots,
         "removed": removed_snapshots,
+        "updated": updated_snapshots,
     }
     event = record_change(
         db,
@@ -472,7 +577,10 @@ class TagService:
             )
         )
         if kind is not None:
-            query = query.where(ItemTag.kind == kind)
+            kind_value = kind.value if isinstance(kind, ItemTagKind) else kind
+            if not isinstance(kind_value, str) or kind_value not in ALLOWED_TAG_KINDS:
+                raise TagValidationError(f"unsupported tag kind: {kind!r}")
+            query = query.where(ItemTag.kind == kind_value)
         rows = session.execute(query).all()
         return [
             TagFacet(

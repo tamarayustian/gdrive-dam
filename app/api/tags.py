@@ -58,14 +58,23 @@ def bulk_tags(
     remove = [op.to_op() for op in payload.remove]
     try:
         events = apply_tags(db, actor, payload.item_ids, add, remove)
+        event = next(iter(events), None)
+        if event is None or len(events) != 1:
+            raise _error(
+                500,
+                "history_error",
+                "Tag action did not record exactly one change event",
+            )
         db.commit()
     except TagValidationError as exc:
         # apply_tags validates before mutating, so there is nothing to undo.
         raise _error(exc.status_code, exc.code, exc.message) from exc
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise
-    event = events[0]
     context = event.scope_json
     action_payload = context.get("payload", {})
     return {
@@ -81,7 +90,7 @@ def bulk_tags(
 
 @router.get("/tags")
 def list_tags(
-    kind: str | None = None,
+    kind: TagKind | None = None,
     actor: User = Depends(require_library_user),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
