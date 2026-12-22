@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import hashlib
 import io
 import math
 import os
 import socket
+import sys
+import types
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -444,10 +447,13 @@ def test_queue_complete_and_invalid_states(
     assert claimed is not None and claimed.id == queued.id
     with pytest.raises(JobOwnershipError):
         queue.complete(claimed, {"x": 1}, worker_id="other")
+    with pytest.raises(JobOwnershipError):
+        queue.fail(claimed, "nope", worker_id="other")
     db_session.expire_all()
     running = db_session.get(Job, queued.id)
     assert running is not None and running.status == "running"
     assert running.locked_by == "w1"
+    assert running.last_error is None
 
     done = queue.complete(claimed, {"ok": True}, worker_id="w1")
     assert done.id == queued.id
@@ -610,6 +616,15 @@ def test_artifact_store_blocks_traversal_unknown_kinds_and_bad_suffixes(
     with pytest.raises(ValueError):
         store.open(f"{symlink_item}/thumbnail/evil.jpg")
 
+    # A symlinked item directory must be rejected before creating any dirs.
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    escaped_item = uuid.uuid4()
+    (root / str(escaped_item)).symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(ValueError):
+        store.save_bytes(escaped_item, "thumbnail", b"x", suffix=".jpg")
+    assert list(outside_dir.rglob("*")) == []
+
     bad_item_ids: list[Any] = ["../evil", "not-a-uuid", "", "/tmp/evil", 123]
     for bad_item in bad_item_ids:
         with pytest.raises((ValueError, TypeError)):
@@ -681,6 +696,20 @@ def test_artifact_store_enforces_max_bytes_and_cleans_up_failed_atomic_write(
     files = [path for path in root.rglob("*") if path.is_file()]
     assert files == [ok.path]
     assert not [path for path in root.rglob("*") if path.name.startswith(".tmp-")]
+
+
+def test_artifact_store_normalizes_negative_zero_frame_time(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "derived", max_bytes=100)
+    item_id = uuid.uuid4()
+    rec = store.save_bytes(
+        item_id, "sampled_frame", b"frame", suffix=".jpg", frame_time_s=-0.0
+    )
+    assert rec.frame_time_s == 0.0
+    assert math.copysign(1.0, rec.frame_time_s) > 0
+    listed = store.list_item(item_id)
+    assert len(listed) == 1
+    assert listed[0].frame_time_s == 0.0
+    assert math.copysign(1.0, listed[0].frame_time_s) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +853,7 @@ def test_local_model_analyzer_sets_offline_flags_without_eager_imports_or_networ
 ) -> None:
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
+    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
 
     real_import = builtins.__import__
     blocked = {"transformers", "torch", "insightface", "PIL"}
@@ -844,6 +874,7 @@ def test_local_model_analyzer_sets_offline_flags_without_eager_imports_or_networ
     assert isinstance(analyzer, MediaAnalyzer)
     assert os.environ["HF_HUB_OFFLINE"] == "1"
     assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
+    assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
     assert analyzer.settings is settings
     assert analyzer.model_versions == {
         "embedding_model": settings.model_embedding_id,
@@ -927,6 +958,247 @@ def test_local_model_analyzer_default_logical_models_fail_closed_offline(
         analyzer.caption(b"image")
     with pytest.raises(ModelConfigurationError):
         analyzer.detect_faces(b"image")
+
+
+def test_local_model_analyzer_normalizes_unnormalized_clip_outputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model_dir = tmp_path / "embedding-model"
+    model_dir.mkdir()
+
+    class FakeTensor:
+        def __init__(self, values: list[float]) -> None:
+            self._values = values
+
+        def to(self, device: str) -> "FakeTensor":
+            return self
+
+        def detach(self) -> "FakeTensor":
+            return self
+
+        def cpu(self) -> "FakeTensor":
+            return self
+
+        def tolist(self) -> list[float]:
+            return list(self._values)
+
+    class FakeBatch:
+        def __init__(self, values: list[float]) -> None:
+            self._values = values
+
+        def __getitem__(self, index: int) -> FakeTensor:
+            assert index == 0
+            return FakeTensor(self._values)
+
+    class FakeCLIPModel:
+        image_vector = [3.0, 4.0] + [0.0] * 510
+        text_vector = [0.0, 5.0, 12.0] + [0.0] * 509
+
+        @classmethod
+        def from_pretrained(
+            cls, source: str, *, local_files_only: bool = False
+        ) -> "FakeCLIPModel":
+            assert local_files_only is True
+            return cls()
+
+        def to(self, device: str) -> "FakeCLIPModel":
+            return self
+
+        def eval(self) -> "FakeCLIPModel":
+            return self
+
+        def get_image_features(self, **inputs: Any) -> FakeBatch:
+            return FakeBatch(self.image_vector)
+
+        def get_text_features(self, **inputs: Any) -> FakeBatch:
+            return FakeBatch(self.text_vector)
+
+    class FakeCLIPProcessor:
+        @classmethod
+        def from_pretrained(
+            cls, source: str, *, local_files_only: bool = False
+        ) -> "FakeCLIPProcessor":
+            assert local_files_only is True
+            return cls()
+
+        def __call__(self, *args: Any, **kwargs: Any) -> dict[str, FakeTensor]:
+            return {"pixel_values": FakeTensor([1.0])}
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.CLIPModel = FakeCLIPModel  # type: ignore[attr-defined]
+    fake_transformers.CLIPProcessor = FakeCLIPProcessor  # type: ignore[attr-defined]
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = lambda: contextlib.nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    settings = Settings(_env_file=None, model_embedding_id=str(model_dir))
+    analyzer = LocalModelAnalyzer(settings)
+
+    image_vector = analyzer.embed_image(object())
+    assert len(image_vector) == 512
+    assert image_vector[:2] == pytest.approx([0.6, 0.8])
+    assert _norm(image_vector) == pytest.approx(1.0)
+    validate_embedding(image_vector)
+
+    text_vector = analyzer.embed_text("hello")
+    expected_norm = math.sqrt(5.0**2 + 12.0**2)
+    assert len(text_vector) == 512
+    assert text_vector[:3] == pytest.approx(
+        [0.0, 5.0 / expected_norm, 12.0 / expected_norm]
+    )
+    assert _norm(text_vector) == pytest.approx(1.0)
+    validate_embedding(text_vector)
+
+
+def _install_fake_insightface(
+    monkeypatch: pytest.MonkeyPatch, face_analysis_cls: type
+) -> types.ModuleType:
+    module = types.ModuleType("insightface")
+    app_module = types.ModuleType("insightface.app")
+    app_module.FaceAnalysis = face_analysis_cls  # type: ignore[attr-defined]
+    module.app = app_module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "insightface", module)
+    monkeypatch.setitem(sys.modules, "insightface.app", app_module)
+    return module
+
+
+def test_local_model_analyzer_resolves_face_pack_root_without_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    insight_root = tmp_path / "insightface"
+    pack = insight_root / "models" / "buffalo_l"
+    pack.mkdir(parents=True)
+    (pack / "det_10g.onnx").write_bytes(b"onnx-detection")
+    (pack / "w600k_r50.onnx").write_bytes(b"onnx-recognition")
+
+    calls: list[dict[str, Any]] = []
+
+    class StubFaceAnalysis:
+        def __init__(
+            self,
+            name: str,
+            root: str,
+            allowed_modules: list[str],
+            providers: list[str],
+        ) -> None:
+            resolved = Path(os.path.join(root, "models", name))
+            assert resolved == pack.resolve()
+            assert resolved.is_dir()
+            assert sorted(resolved.glob("*.onnx"))
+            calls.append(
+                {
+                    "name": name,
+                    "root": root,
+                    "allowed_modules": allowed_modules,
+                    "providers": providers,
+                }
+            )
+            self.models = {"detection": object(), "recognition": object()}
+
+        def prepare(self, ctx_id: int, det_size: tuple[int, int]) -> None:
+            calls.append({"prepared": (ctx_id, det_size)})
+
+    _install_fake_insightface(monkeypatch, StubFaceAnalysis)
+    analyzer = LocalModelAnalyzer(
+        Settings(_env_file=None, model_face_id=str(pack))
+    )
+    analyzer._ensure_face_loaded()
+    assert calls[0] == {
+        "name": "buffalo_l",
+        "root": str(insight_root),
+        "allowed_modules": ["detection", "recognition"],
+        "providers": ["CPUExecutionProvider"],
+    }
+    assert calls[1] == {"prepared": (-1, (640, 640))}
+    assert analyzer._face_app is not None
+    analyzer._ensure_face_loaded()
+    assert len(calls) == 2
+
+
+def test_local_model_analyzer_resolves_direct_face_pack_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pack = tmp_path / "face-pack"
+    pack.mkdir()
+    (pack / "model.onnx").write_bytes(b"onnx")
+    calls: list[dict[str, str]] = []
+
+    class StubFaceAnalysis:
+        def __init__(
+            self,
+            name: str,
+            root: str,
+            allowed_modules: list[str],
+            providers: list[str],
+        ) -> None:
+            resolved = Path(os.path.join(root, "models", name))
+            assert resolved == pack.resolve()
+            calls.append({"root": root, "name": name})
+            self.models = {"detection": object(), "recognition": object()}
+
+        def prepare(self, ctx_id: int, det_size: tuple[int, int]) -> None:
+            pass
+
+    _install_fake_insightface(monkeypatch, StubFaceAnalysis)
+    analyzer = LocalModelAnalyzer(
+        Settings(_env_file=None, model_face_id=str(pack))
+    )
+    analyzer._ensure_face_loaded()
+    assert len(calls) == 1
+    assert Path(os.path.join(calls[0]["root"], "models", calls[0]["name"])) == pack.resolve()
+
+
+def test_local_model_analyzer_face_missing_local_files_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pack = tmp_path / "insightface" / "models" / "empty_pack"
+    pack.mkdir(parents=True)
+    constructed: list[bool] = []
+
+    class StubFaceAnalysis:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            constructed.append(True)
+            raise AssertionError("must not construct without local model files")
+
+    _install_fake_insightface(monkeypatch, StubFaceAnalysis)
+    analyzer = LocalModelAnalyzer(
+        Settings(_env_file=None, model_face_id=str(pack))
+    )
+    with pytest.raises(ModelConfigurationError) as exc_info:
+        analyzer.detect_faces(object())
+    message = str(exc_info.value).lower()
+    assert "onnx" in message
+    assert "provision" in message
+    assert constructed == []
+    assert analyzer._face_app is None
+
+
+def test_local_model_analyzer_face_missing_required_modules_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pack = tmp_path / "insightface" / "models" / "partial_pack"
+    pack.mkdir(parents=True)
+    (pack / "det_only.onnx").write_bytes(b"onnx")
+    prepared: list[bool] = []
+
+    class StubFaceAnalysis:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.models = {"detection": object()}
+
+        def prepare(self, ctx_id: int, det_size: tuple[int, int]) -> None:
+            prepared.append(True)
+
+    _install_fake_insightface(monkeypatch, StubFaceAnalysis)
+    analyzer = LocalModelAnalyzer(
+        Settings(_env_file=None, model_face_id=str(pack))
+    )
+    with pytest.raises(ModelConfigurationError) as exc_info:
+        analyzer.detect_faces(object())
+    message = str(exc_info.value).lower()
+    assert "recognition" in message
+    assert prepared == []
+    assert analyzer._face_app is None
 
 
 # ---------------------------------------------------------------------------

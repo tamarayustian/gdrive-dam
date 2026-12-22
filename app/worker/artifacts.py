@@ -177,6 +177,8 @@ class ArtifactStore:
                 raise ArtifactValidationError(
                     "frame_time_s must be a finite non-negative number"
                 )
+            if frame_time_s == 0.0:
+                frame_time_s = 0.0
 
         if isinstance(data, bytes):
             payload = data
@@ -207,7 +209,15 @@ class ArtifactStore:
 
         self.root.mkdir(parents=True, exist_ok=True)
         root_resolved = self.root.resolve()
-        kind_dir = self.root / item_key / validated_kind
+        item_dir = self.root / item_key
+        kind_dir = item_dir / validated_kind
+        for directory in (item_dir, kind_dir):
+            if directory.exists() or directory.is_symlink():
+                resolved = directory.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    raise ArtifactValidationError(
+                        "artifact directory escapes derived root"
+                    )
         kind_dir.mkdir(parents=True, exist_ok=True)
         resolved_dir = kind_dir.resolve()
         if not resolved_dir.is_relative_to(root_resolved):

@@ -456,10 +456,7 @@ class LocalModelAnalyzer:
         self._caption_model = model
         self._torch = torch
 
-    def _ensure_face_loaded(self) -> None:
-        if self._face_app is not None:
-            return
-        _configure_offline_environment()
+    def _resolve_face_model(self) -> tuple[Path, str, str]:
         path = self._model_path_or_fail(self._face_id, "face")
         if path is None:
             raise ModelConfigurationError(
@@ -470,6 +467,37 @@ class LocalModelAnalyzer:
             raise ModelConfigurationError(
                 f"local face model path is not a directory: {path}"
             )
+        resolved_path = path.resolve()
+        onnx_files = sorted(resolved_path.glob("*.onnx"))
+        if not onnx_files:
+            raise ModelConfigurationError(
+                f"local face model directory contains no .onnx model files: "
+                f"{resolved_path}; provision the InsightFace model pack locally "
+                "before running analysis"
+            )
+        if resolved_path.parent.name == "models":
+            root = resolved_path.parent.parent
+            name = resolved_path.name
+        else:
+            # InsightFace resolves packs as os.path.join(root, "models", name).
+            # Passing the validated absolute pack directory as name makes that
+            # join resolve to the exact existing directory, so ensure_available()
+            # never attempts a download.
+            root = resolved_path.parent
+            name = str(resolved_path)
+        expected_dir = Path(os.path.join(str(root), "models", name)).resolve()
+        if expected_dir != resolved_path:
+            raise ModelConfigurationError(
+                f"local face model path {resolved_path} cannot be mapped to a "
+                "local InsightFace model directory"
+            )
+        return resolved_path, str(root), name
+
+    def _ensure_face_loaded(self) -> None:
+        if self._face_app is not None:
+            return
+        _configure_offline_environment()
+        _, root, name = self._resolve_face_model()
         try:
             import insightface
         except ImportError as exc:
@@ -484,12 +512,22 @@ class LocalModelAnalyzer:
             )
             ctx_id = -1 if self.settings.model_device.strip().lower() == "cpu" else 0
             app = insightface.app.FaceAnalysis(
-                name=path.name,
-                root=str(path.parent),
+                name=name,
+                root=root,
                 allowed_modules=["detection", "recognition"],
                 providers=providers,
             )
+            loaded_modules = set(getattr(app, "models", {}) or {})
+            missing_modules = {"detection", "recognition"} - loaded_modules
+            if missing_modules:
+                raise ModelConfigurationError(
+                    f"local face model {self._face_id!r} is missing required "
+                    f"modules {sorted(missing_modules)}; provision the local "
+                    "InsightFace pack with detection and recognition models"
+                )
             app.prepare(ctx_id=ctx_id, det_size=(640, 640))
+        except ModelConfigurationError:
+            raise
         except Exception as exc:
             raise ModelConfigurationError(
                 f"failed to load local face model "
@@ -512,8 +550,11 @@ class LocalModelAnalyzer:
             }
             features = self._embedding_model.get_image_features(**inputs)
         vector = features[0].detach().cpu().tolist()
+        normalized = l2_normalize(vector)
         return validate_embedding(
-            vector, dim=self.settings.embedding_dim, field_name="image embedding"
+            normalized,
+            dim=self.settings.embedding_dim,
+            field_name="image embedding",
         )
 
     def embed_text(self, text: str) -> list[float]:
@@ -531,8 +572,11 @@ class LocalModelAnalyzer:
             }
             features = self._embedding_model.get_text_features(**inputs)
         vector = features[0].detach().cpu().tolist()
+        normalized = l2_normalize(vector)
         return validate_embedding(
-            vector, dim=self.settings.embedding_dim, field_name="text embedding"
+            normalized,
+            dim=self.settings.embedding_dim,
+            field_name="text embedding",
         )
 
     def caption(self, img: Any) -> str:

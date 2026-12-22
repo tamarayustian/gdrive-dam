@@ -67,10 +67,14 @@ Apply migrations to the dev database:
   `LocalModelAnalyzer` loads models from local paths/HF cache with
   `HF_HUB_OFFLINE=1`/`TRANSFORMERS_OFFLINE=1` and `local_files_only=True`,
   refuses URL/external-endpoint IDs, and fails closed with a configuration
-  error when local model files/dependencies are missing. Provision model files
-  (and `torch`/`transformers`, optional `insightface`/`Pillow`) in the
-  deployment image before enabling analysis; unit tests use `FakeAnalyzer` and
-  never download weights.
+  error when local model files/dependencies are missing. `MODEL_FACE_ID` must
+  point to a provisioned local InsightFace model pack directory containing
+  `.onnx` files (standard `<root>/models/<pack>` layout or direct pack path;
+  the exact directory is validated locally before `FaceAnalysis` is created so
+  no model download occurs). Provision model files (and
+  `torch`/`transformers`, optional `insightface`/`Pillow`) in the deployment
+  image before enabling analysis; unit tests use `FakeAnalyzer` and never
+  download weights.
 - `EMBEDDING_DIM=512`, `FACE_EMBEDDING_DIM=512`, `THUMBNAIL_MAX_PX=480`,
   `PROXY_MAX_HEIGHT=720`
 - `JOB_STALE_SECONDS=1800` — stale running lease threshold for job reclaim

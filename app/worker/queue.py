@@ -110,8 +110,8 @@ class JobQueue:
     # Transaction helpers -------------------------------------------------
 
     def _db_now(self) -> datetime:
-        value = self.db.scalar(select(func.now()))
-        if value is None:  # pragma: no cover - PostgreSQL always returns now()
+        value = self.db.scalar(select(func.clock_timestamp()))
+        if value is None:  # pragma: no cover - PostgreSQL always returns clock_timestamp()
             raise JobQueueError("database did not return current time")
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
