@@ -12,6 +12,7 @@ htmlcov/
 # Local configuration and secrets
 .env
 .env.*
+!deploy/.env.example
 
 # Derived media artifacts
 derived/

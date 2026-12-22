@@ -1,0 +1,160 @@
+# Production single-VPS Compose stack: app + local indexing worker + pgvector.
+# Copy deploy/.env.example to deploy/.env (chmod 600) and replace placeholders.
+# Usage:
+#   docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env up -d --build
+#
+# Only the app port is bound to localhost for a TLS reverse proxy/tunnel.
+# Database, worker and admin/debug ports are never published publicly.
+name: film-dam
+
+x-app-environment: &app-environment
+  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in deploy/.env}
+  SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in deploy/.env}
+  BURST_SHARED_TOKEN: ${BURST_SHARED_TOKEN:?set BURST_SHARED_TOKEN in deploy/.env}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,app}
+  DERIVED_ROOT: ${DERIVED_ROOT:-/srv/derived}
+  BACKUP_DIR: ${BACKUP_DIR:-/srv/backups}
+  BURST_SCRATCH_ROOT: ${BURST_SCRATCH_ROOT:-/srv/burst-scratch}
+  BURST_API_URL: ${BURST_API_URL:-}
+  BURST_POLL_SECONDS: ${BURST_POLL_SECONDS:-5}
+  BURST_REQUEST_TIMEOUT_SECONDS: ${BURST_REQUEST_TIMEOUT_SECONDS:-60}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+  DRIVE_IDS: ${DRIVE_IDS:-}
+  DRIVE_POLL_SECONDS: ${DRIVE_POLL_SECONDS:-300}
+  DRIVE_SYNC_ENABLED: ${DRIVE_SYNC_ENABLED:-true}
+  GOOGLE_SERVICE_ACCOUNT_FILE: ${GOOGLE_SERVICE_ACCOUNT_FILE:-}
+  GOOGLE_DRIVE_ACCESS_TOKEN: ${GOOGLE_DRIVE_ACCESS_TOKEN:-}
+  MODEL_PROVIDER: ${MODEL_PROVIDER:-local}
+  MODEL_EMBEDDING_ID: ${MODEL_EMBEDDING_ID:-}
+  MODEL_EMBEDDING_VERSION: ${MODEL_EMBEDDING_VERSION:-1}
+  MODEL_CAPTION_ID: ${MODEL_CAPTION_ID:-}
+  MODEL_CAPTION_PROMPT_VERSION: ${MODEL_CAPTION_PROMPT_VERSION:-1}
+  MODEL_FACE_ID: ${MODEL_FACE_ID:-}
+  MODEL_FACE_VERSION: ${MODEL_FACE_VERSION:-1}
+  MODEL_DEVICE: ${MODEL_DEVICE:-cpu}
+  EMBEDDING_DIM: ${EMBEDDING_DIM:-512}
+  FACE_EMBEDDING_DIM: ${FACE_EMBEDDING_DIM:-512}
+  THUMBNAIL_MAX_PX: ${THUMBNAIL_MAX_PX:-480}
+  PROXY_MAX_HEIGHT: ${PROXY_MAX_HEIGHT:-720}
+  HMCC_VIDEO_FRAME_COUNT: ${HMCC_VIDEO_FRAME_COUNT:-6}
+  VIDEO_FRAME_COUNT: ${HMCC_VIDEO_FRAME_COUNT:-6}
+  ARTIFACT_MAX_BYTES: ${ARTIFACT_MAX_BYTES:-104857600}
+  JOB_STALE_SECONDS: ${JOB_STALE_SECONDS:-1800}
+  JOB_RETRY_BACKOFF_SECONDS: ${JOB_RETRY_BACKOFF_SECONDS:-60,300,1800}
+  INDEXING_BUDGET_CAP_HKD: ${INDEXING_BUDGET_CAP_HKD:-12000}
+  MONTHLY_BUDGET_THRESHOLD_HKD: ${MONTHLY_BUDGET_THRESHOLD_HKD:-300}
+  HF_HOME: /srv/models/huggingface
+  TRANSFORMERS_CACHE: /srv/models/huggingface
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+
+x-app-volumes: &app-volumes
+  - derived:/srv/derived
+  - backups:/srv/backups
+  - models:/srv/models:ro
+  - burst_scratch:/srv/burst-scratch
+  - ${DAM_SECRETS_DIR:-/srv/secrets}:/srv/secrets:ro
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dam}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-google_drive_dam}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-dam} -d ${POSTGRES_DB:-google_drive_dam}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    security_opt:
+      - no-new-privileges:true
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: film-dam:latest
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-environment
+    command:
+      - sh
+      - -c
+      - >-
+        alembic upgrade head &&
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    volumes: *app-volumes
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: film-dam:latest
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-environment
+    command:
+      - python
+      - -m
+      - app.worker.local_worker
+      - --worker-id
+      - vps-worker
+      - --poll-seconds
+      - ${WORKER_POLL_SECONDS:-10}
+    volumes: *app-volumes
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    depends_on:
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pgdata:
+  derived:
+  backups:
+  models:
+  burst_scratch:

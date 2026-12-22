@@ -10,6 +10,9 @@ from typing import Annotated
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+BURST_TOKEN_HEADER = "X-Burst-Token"
+BURST_WORKER_HEADER = "X-Burst-Worker-Id"
+
 
 class Settings(BaseSettings):
     """Runtime configuration.
@@ -40,9 +43,21 @@ class Settings(BaseSettings):
     drive_sync_enabled: bool = True
 
     burst_shared_token: str = ""
+    burst_scratch_root: Path | None = None
+    burst_poll_seconds: float = 5.0
+    burst_request_timeout_seconds: float = 60.0
+    burst_api_url: str = ""
     session_secret: str = ""
 
-    # Local-only model configuration/version identifiers.
+    # Deployment/ops settings (used by scripts and production configuration).
+    allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    backup_dir: Path = Path("backups")
+    indexing_budget_cap_hkd: float = 12000.0
+    monthly_budget_threshold_hkd: float = 300.0
+
+    # Local-only model configuration/version identifiers. External AI providers
+    # are never allowed; only the local provider is accepted.
+    model_provider: str = "local"
     model_embedding_id: str = "local/clip-image-text"
     model_embedding_version: str = "1"
     model_caption_id: str = "local/vlm-caption"
@@ -88,6 +103,61 @@ class Settings(BaseSettings):
                     raise ValueError("drive_ids must be a list or comma-separated string")
                 return [str(item).strip() for item in parsed if str(item).strip()]
             return [part.strip() for part in raw.split(",") if part.strip()]
+        return value
+
+    @field_validator("burst_scratch_root", mode="before")
+    @classmethod
+    def _empty_scratch_root(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def _parse_allowed_hosts(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError(
+                        "allowed_hosts must be a list or comma-separated string"
+                    )
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [part.strip() for part in raw.split(",") if part.strip()]
+        return value
+
+    @field_validator("model_provider")
+    @classmethod
+    def _local_provider_only(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized != "local":
+            raise ValueError(
+                "external AI providers are not allowed; model_provider must be 'local'"
+            )
+        return normalized
+
+    @field_validator(
+        "burst_poll_seconds",
+        "burst_request_timeout_seconds",
+        "indexing_budget_cap_hkd",
+        "monthly_budget_threshold_hkd",
+    )
+    @classmethod
+    def _nonnegative_ops_limits(cls, value: float) -> float:
+        if isinstance(value, bool) or value < 0:
+            raise ValueError("operational limits must be non-negative")
+        return value
+
+    @field_validator("burst_poll_seconds", "burst_request_timeout_seconds")
+    @classmethod
+    def _positive_burst_timings(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("burst timings must be positive")
         return value
 
     @field_validator("job_retry_backoff_seconds", mode="before")

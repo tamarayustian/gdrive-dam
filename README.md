@@ -84,6 +84,15 @@ Apply migrations to the dev database:
 - `DRIVE_POLL_SECONDS` — automatic Drive polling cadence (default `300`)
 - `DRIVE_SYNC_ENABLED` — set `false` to disable background polling
 - `BURST_SHARED_TOKEN`, `SESSION_SECRET` — required in deployment
+- `BURST_SCRATCH_ROOT`, `BURST_POLL_SECONDS`, `BURST_REQUEST_TIMEOUT_SECONDS`,
+  `BURST_API_URL` — burst worker scratch directory/loop/HTTP settings;
+  `/internal/burst/*` is enabled only when `BURST_SHARED_TOKEN` is set
+  (constant-time `X-Burst-Token` header; lease returns a generated
+  `worker_id` required as `X-Burst-Worker-Id` for uploads/complete/fail).
+- `ALLOWED_HOSTS` — optional comma/JSON host allowlist for
+  `TrustedHostMiddleware` (empty locally); `BACKUP_DIR`,
+  `INDEXING_BUDGET_CAP_HKD=12000`, `MONTHLY_BUDGET_THRESHOLD_HKD=300` — ops
+  defaults; `MODEL_PROVIDER=local` only (external providers refused).
 - `MODEL_EMBEDDING_ID`, `MODEL_EMBEDDING_VERSION`, `MODEL_CAPTION_ID`,
   `MODEL_CAPTION_PROMPT_VERSION`, `MODEL_FACE_ID`, `MODEL_FACE_VERSION`,
   `MODEL_DEVICE` — local model identifiers/versions (no external AI calls).
@@ -159,6 +168,31 @@ Apply migrations to the dev database:
   `index_media` jobs with `JobQueue`, runs `process_media`, completes or fails
   the job with retry/permanent classification (`run_once`), and provides
   `run_forever` with graceful `SIGTERM`/`SIGINT`/`stop()` handling (including
-  an injected `stop_event`).
+  an injected `stop_event`). `python -m app.worker.local_worker` runs the VPS
+  worker loop.
+- `burst_worker.BurstWorker(api_url, token, drive_source, analyzer)` —
+  temporary local-GPU burst worker: HTTP transport (`BurstHttpTransport`,
+  stdlib streaming `http.client`) leases only `index_media` jobs from
+  `/internal/burst/jobs/lease`, downloads Drive originals directly into unique
+  temp scratch, reuses pure `pipeline.process_file`, uploads only derived
+  artifacts over authenticated streaming `PUT`, retries idempotent
+  `/complete`, records `/fail` retry/permanent errors, and removes temp
+  originals/frames/scratch in `finally` (including interrupt/SIGTERM). Local
+  models only; tests inject an in-process transport and never use network.
+- Internal burst API (`app/api/burst.py`): disabled (404) unless
+  `BURST_SHARED_TOKEN` is configured; constant-time `X-Burst-Token`; no user/
+  management auth bypass; derived-only uploads with kind/suffix/size/traversal
+  checks; strict complete validation (finite metadata, 512-d normalized
+  embeddings, artifact generation/path checks) and transactional import of
+  derived rows under item row/advisory locks; no `ChangeEvent` or audience
+  link writes.
+- Deployment/ops: `deploy/Dockerfile`, `deploy/docker-compose.vps.yml`,
+  `deploy/.env.example`, `deploy/ops-runbook.md`, plus
+  `scripts/backup.sh` (age-encrypted `pg_dump` + optional config/derived
+  manifest), `scripts/restore_smoke.sh` (temp DB schema/row-count check,
+  refuses production targets) and `scripts/benchmark_sample.py --sample N`
+  (offline extrapolation and HKD 12,000 one-time / HKD 300 monthly budget
+  gate; estimates only, non-zero refusal). Real Google/GPU/model/restore-smoke
+  production gates remain PENDING until run on staging with witnesses.
 
 The local `docker-compose.yml` credentials are for development/testing only.

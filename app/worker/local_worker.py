@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
+import os
 import signal
+import socket
 import threading
 from collections.abc import Iterable
 from pathlib import Path
@@ -12,6 +15,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.db import get_engine
 from app.drive.base import DriveSource
 from app.worker.analyzer import LocalModelAnalyzer, MediaAnalyzer
 from app.worker.artifacts import ArtifactStore
@@ -211,3 +215,47 @@ class LocalWorker:
                     signal.signal(sig, handler)
                 except (ValueError, OSError):
                     logger.warning("failed to restore signal handler for %s", sig)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Local/VPS indexing worker (claims index_media jobs)"
+    )
+    parser.add_argument(
+        "--worker-id",
+        default=f"{socket.gethostname()}-{os.getpid()}",
+        help="Stable worker identifier for job leases",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=10.0,
+        help="Idle polling interval in seconds",
+    )
+    parser.add_argument(
+        "--types",
+        default=INDEX_MEDIA_JOB_TYPE,
+        help="Comma-separated job types to claim (default: index_media)",
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    settings = get_settings()
+    types = [part.strip() for part in args.types.split(",") if part.strip()]
+    db = Session(get_engine(settings.database_url), expire_on_commit=False)
+    try:
+        worker = LocalWorker(db, settings=settings)
+        worker.run_forever(
+            args.worker_id,
+            types=types or [INDEX_MEDIA_JOB_TYPE],
+            poll_seconds=args.poll_seconds,
+        )
+    finally:
+        db.close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI entry
+    raise SystemExit(main())

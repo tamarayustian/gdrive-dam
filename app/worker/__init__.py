@@ -50,6 +50,12 @@ from app.worker.media import (
     make_thumbnail,
     make_video_proxy,
 )
+from app.worker.burst_worker import (
+    BurstHttpError,
+    BurstHttpTransport,
+    BurstWorker,
+    processed_payload_to_json,
+)
 from app.worker.pipeline import (
     ArtifactSink,
     ArtifactStoreSink,
@@ -75,7 +81,10 @@ __all__ = [
     "ArtifactUpload",
     "ArtifactValidationError",
     "AutoAnnotationPayload",
+    "BurstHttpError",
+    "BurstHttpTransport",
     "BurstTransport",
+    "BurstWorker",
     "DEFAULT_RETRY_BACKOFF_SECONDS",
     "DEFAULT_STALE_SECONDS",
     "EMBEDDING_DIM",
@@ -113,6 +122,7 @@ __all__ = [
     "make_video_proxy",
     "process_file",
     "process_media",
+    "processed_payload_to_json",
     "validate_embedding",
     "validate_face_detections",
 ]

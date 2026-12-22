@@ -11,8 +11,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
+from app.api.burst import router as burst_router
 from app.api.entities import router as entities_router
 from app.api.history import router as history_router
 from app.api.links import router as links_router
@@ -38,6 +41,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Google Drive DAM", lifespan=lifespan)
+_startup_settings = get_settings()
+if _startup_settings.allowed_hosts:
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=_startup_settings.allowed_hosts
+    )
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(search_router)
@@ -46,6 +54,7 @@ app.include_router(entities_router)
 app.include_router(history_router)
 app.include_router(links_router)
 app.include_router(public_router)
+app.include_router(burst_router)
 
 
 @app.get("/healthz")
