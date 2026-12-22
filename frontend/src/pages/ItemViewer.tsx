@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
-import { api } from "../lib/api";
+import { api, isAbortError } from "../lib/api";
 import {
   errorMessage,
   formatBytes,
@@ -48,13 +48,46 @@ export function ItemViewer({ itemId, onClose }: ItemViewerProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusableElements = (): HTMLElement[] => {
+      const root = dialogRef.current;
+      if (!root) return [];
+      return Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.tabIndex !== -1);
+    };
     closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
+        event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = focusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      const insideDialog = Boolean(dialogRef.current?.contains(active));
+      if (event.shiftKey) {
+        if (!insideDialog || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!insideDialog || active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -63,6 +96,9 @@ export function ItemViewer({ itemId, onClose }: ItemViewerProps) {
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = previousOverflow;
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus();
+      }
     };
   }, [onClose]);
 
@@ -80,7 +116,7 @@ export function ItemViewer({ itemId, onClose }: ItemViewerProps) {
       })
       .catch((caught) => {
         if (!active) return;
-        if (caught instanceof Error && caught.name === "AbortError") return;
+        if (isAbortError(caught)) return;
         setError(errorMessage(caught));
       })
       .finally(() => {
@@ -106,6 +142,7 @@ export function ItemViewer({ itemId, onClose }: ItemViewerProps) {
       }}
     >
       <div
+        ref={dialogRef}
         className="viewer-dialog"
         role="dialog"
         aria-modal="true"

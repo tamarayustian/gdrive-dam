@@ -63,6 +63,19 @@ describe("App auth and route guards", () => {
     expect(mocks.api.listUsers).not.toHaveBeenCalled();
   });
 
+  it("renders a denial for any 403 even when the backend provides no code", async () => {
+    mocks.apiFetch.mockRejectedValueOnce(
+      new ApiError("Access is pending administrator review", 403, ""),
+    );
+    render(<App />);
+
+    expect(await screen.findByText("Access was not granted")).toBeInTheDocument();
+    expect(screen.getByText("Access is pending administrator review")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Sign in with Google/i })).toBeNull();
+    expect(mocks.api.search).not.toHaveBeenCalled();
+    expect(mocks.api.listUsers).not.toHaveBeenCalled();
+  });
+
   it("explains allowlist approval on the login denial page", async () => {
     window.history.replaceState(null, "", "/login?error=not_approved");
     mocks.apiFetch.mockRejectedValueOnce(

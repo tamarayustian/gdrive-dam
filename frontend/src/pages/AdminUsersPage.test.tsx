@@ -1,8 +1,10 @@
+import { StrictMode } from "react";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "../auth/AuthContext";
 import { ApiError } from "../lib/api";
+import type { AdminUser } from "../lib/types";
 import { AdminUsersPage } from "./AdminUsersPage";
 import { makeAdminUser, makeMe } from "../test/fixtures";
 
@@ -139,5 +141,69 @@ describe("AdminUsersPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Admin service is unavailable",
     );
+  });
+
+  it("ignores an aborted stale load under StrictMode without a false error", async () => {
+    mocks.apiFetch.mockImplementation(async (path: string) => {
+      if (path === "/api/auth/me") return makeMe("maintainer");
+      throw new Error(`unexpected request ${path}`);
+    });
+    const member = makeAdminUser("u-member", "member@example.org", "regular_member", {
+      display_name: "Rae Regular",
+    });
+    mocks.api.listUsers
+      .mockImplementationOnce((_include: boolean, signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          const abort = () =>
+            reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+          if (signal?.aborted) abort();
+          else signal?.addEventListener("abort", abort, { once: true });
+        }),
+      )
+      .mockResolvedValueOnce([member]);
+
+    render(
+      <StrictMode>
+        <AuthProvider>
+          <AdminUsersPage />
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Rae Regular")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Could not load users/i)).toBeNull();
+    expect(mocks.api.listUsers).toHaveBeenCalledTimes(2);
+  });
+
+  it("disables all row actions while an update is pending", async () => {
+    const maintainer = makeAdminUser("u-maint", "maint@example.org", "maintainer", {
+      display_name: "Mara Maintainer",
+    });
+    const member = makeAdminUser("u-member", "member@example.org", "regular_member", {
+      display_name: "Rae Regular",
+    });
+    mocks.api.listUsers.mockResolvedValue([maintainer, member]);
+    let resolveUpdate: (value: AdminUser) => void = () => undefined;
+    mocks.api.updateUser.mockImplementationOnce(
+      () =>
+        new Promise<AdminUser>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    const user = userEvent.setup();
+    await renderAdmin("maintainer");
+    await screen.findByText("Rae Regular");
+
+    await user.click(screen.getByRole("button", { name: "Disable member@example.org" }));
+    expect(screen.getByLabelText("Role for maint@example.org")).toBeDisabled();
+    expect(screen.getByLabelText("Role for member@example.org")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Disable maint@example.org" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Disable member@example.org" })).toBeDisabled();
+
+    resolveUpdate({ ...member, status: "disabled" });
+    expect(await screen.findByRole("button", { name: "Enable member@example.org" })).toBeEnabled();
+    expect(screen.getByLabelText("Role for maint@example.org")).toBeEnabled();
   });
 });

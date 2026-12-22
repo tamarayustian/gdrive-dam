@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { AppHeader } from "../components/AppHeader";
-import { api } from "../lib/api";
+import { api, isAbortError } from "../lib/api";
 import { errorMessage, roleLabel, ROLE_LABELS, ROLE_ORDER } from "../lib/format";
 import type { AdminUser, Role } from "../lib/types";
 
@@ -29,18 +29,22 @@ export function AdminUsersPage() {
 
   const [pendingUserId, setPendingUserId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const loadSeq = useRef(0);
 
   const loadUsers = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setLoadError(null);
     try {
       const result = await api.listUsers(true, signal);
+      if (seq !== loadSeq.current || signal?.aborted) return;
       setUsers(sortUsers(Array.isArray(result) ? result : []));
     } catch (caught) {
-      if (caught instanceof Error && caught.name === "AbortError") return;
+      if (seq !== loadSeq.current || signal?.aborted) return;
+      if (isAbortError(caught)) return;
       setLoadError(errorMessage(caught));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current && !signal?.aborted) setLoading(false);
     }
   }, []);
 
@@ -104,6 +108,7 @@ export function AdminUsersPage() {
   };
 
   const rows = useMemo(() => users ?? [], [users]);
+  const actionsBusy = pendingUserId !== null;
 
   return (
     <>
@@ -298,7 +303,7 @@ export function AdminUsersPage() {
                               onChange={(event) =>
                                 void handleUpdate(user, { role: event.target.value as Role })
                               }
-                              disabled={isPending}
+                              disabled={actionsBusy}
                             >
                               {(isMaintainer || user.role === "maintainer"
                                 ? ROLE_ORDER
@@ -345,7 +350,7 @@ export function AdminUsersPage() {
                                   status: isActive ? "disabled" : "active",
                                 })
                               }
-                              disabled={isPending}
+                              disabled={actionsBusy}
                             >
                               {isPending ? "Saving…" : isActive ? "Disable" : "Enable"}
                             </button>

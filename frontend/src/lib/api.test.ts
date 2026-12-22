@@ -156,4 +156,39 @@ describe("apiFetch", () => {
     });
     await expect(apiFetch("/api/empty")).resolves.toBeUndefined();
   });
+
+  it("propagates abort errors unchanged instead of wrapping them as network_error", async () => {
+    const controller = new AbortController();
+    const abortError = Object.assign(new Error("The operation was aborted."), {
+      name: "AbortError",
+    });
+    fetchMock.mockRejectedValueOnce(abortError);
+    try {
+      await apiFetch("/api/search", {
+        method: "POST",
+        body: {},
+        signal: controller.signal,
+      });
+      throw new Error("expected abort rejection");
+    } catch (error) {
+      expect(error).toBe(abortError);
+      expect(error).not.toBeInstanceOf(ApiError);
+      expect((error as Error).name).toBe("AbortError");
+    }
+
+    controller.abort();
+    const preAbortedError = new TypeError("fetch aborted");
+    fetchMock.mockRejectedValueOnce(preAbortedError);
+    try {
+      await apiFetch("/api/search", {
+        method: "POST",
+        body: {},
+        signal: controller.signal,
+      });
+      throw new Error("expected pre-aborted rejection");
+    } catch (error) {
+      expect(error).toBe(preAbortedError);
+      expect(error).not.toBeInstanceOf(ApiError);
+    }
+  });
 });

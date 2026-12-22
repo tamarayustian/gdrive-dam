@@ -1,9 +1,9 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "../auth/AuthContext";
 import { LibraryPage } from "./LibraryPage";
-import { makeDetail, makeEntity, makeItem, makeMe } from "../test/fixtures";
+import { capabilitiesFor, makeDetail, makeEntity, makeItem, makeMe } from "../test/fixtures";
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -32,9 +32,12 @@ const itemB = makeItem("item-b", "Item B", {
   events: ["Baptism"],
 });
 
-async function renderLibrary(role: "maintainer" | "leader" | "regular_member" = "maintainer") {
+async function renderLibrary(
+  role: "maintainer" | "leader" | "regular_member" = "maintainer",
+  overrides: Parameters<typeof makeMe>[1] = {},
+) {
   mocks.apiFetch.mockImplementation(async (path: string) => {
-    if (path === "/api/auth/me") return makeMe(role);
+    if (path === "/api/auth/me") return makeMe(role, overrides);
     throw new Error(`unexpected request ${path}`);
   });
   const utils = render(
@@ -104,6 +107,110 @@ describe("LibraryPage", () => {
       mocks.apiFetch.mock.calls.some(([path]) => String(path).includes("link")),
     ).toBe(false);
     expect(await screen.findByText(/Tag added to 2 items/i)).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText("Select Item B"));
+    expect(screen.queryByText(/Tag added to 2 items/i)).toBeNull();
+  });
+
+  it("refreshes after bulk tagging with the applied query and filters, not live drafts", async () => {
+    mocks.api.search.mockResolvedValue({
+      items: [itemA, itemB],
+      total: 2,
+      page: 1,
+      per_page: 24,
+    });
+    mocks.api.bulkTags.mockResolvedValue({
+      change_event_id: "event-draft",
+      item_ids: [itemA.id],
+      created: [{ kind: "action", label: "baptism" }],
+      added: [{ kind: "action", label: "baptism" }],
+      removed: [],
+      tags: {},
+    });
+
+    const user = userEvent.setup();
+    await renderLibrary();
+    await screen.findByText("Item A");
+    expect(mocks.api.search).toHaveBeenLastCalledWith({ page: 1, per_page: 24 });
+
+    // Draft edits that were never submitted via Search / Apply filters.
+    await user.type(screen.getByLabelText("Search library"), "unsubmitted draft");
+    await user.selectOptions(screen.getByLabelText("Person"), "person-1");
+    await user.selectOptions(screen.getByLabelText("Media type"), "video");
+
+    await user.click(screen.getByLabelText("Select Item A"));
+    await user.type(screen.getByPlaceholderText("Tag value"), "baptism");
+    await user.click(screen.getByRole("button", { name: "Apply tags" }));
+
+    await waitFor(() =>
+      expect(mocks.api.search).toHaveBeenLastCalledWith({ page: 1, per_page: 24 }),
+    );
+    expect(mocks.api.search).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders bulk-tag errors and leaves the input available", async () => {
+    mocks.api.search.mockResolvedValue({
+      items: [itemA],
+      total: 1,
+      page: 1,
+      per_page: 24,
+    });
+    mocks.api.bulkTags.mockRejectedValue(new Error("Tag value is not allowed"));
+
+    const user = userEvent.setup();
+    await renderLibrary();
+    await screen.findByText("Item A");
+    await user.click(screen.getByLabelText("Select Item A"));
+    await user.type(screen.getByPlaceholderText("Tag value"), "bad");
+    await user.click(screen.getByRole("button", { name: "Apply tags" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Tag value is not allowed");
+    expect(screen.getByPlaceholderText("Tag value")).toBeEnabled();
+  });
+
+  it("lets regular members with library edit capability bulk tag", async () => {
+    mocks.api.search.mockResolvedValue({
+      items: [itemA],
+      total: 1,
+      page: 1,
+      per_page: 24,
+    });
+    mocks.api.bulkTags.mockResolvedValue({
+      change_event_id: "event-regular",
+      item_ids: [itemA.id],
+      created: [{ kind: "action", label: "baptism" }],
+      added: [{ kind: "action", label: "baptism" }],
+      removed: [],
+      tags: {},
+    });
+
+    const user = userEvent.setup();
+    await renderLibrary("regular_member");
+    await screen.findByText("Item A");
+    await user.click(screen.getByLabelText("Select Item A"));
+    await user.type(screen.getByPlaceholderText("Tag value"), "baptism");
+    await user.click(screen.getByRole("button", { name: "Apply tags" }));
+
+    expect(mocks.api.bulkTags).toHaveBeenCalledWith({
+      item_ids: [itemA.id],
+      add: [{ kind: "action", label: "baptism" }],
+      remove: [],
+    });
+  });
+
+  it("hides selection and bulk tagging without edit_library capability", async () => {
+    mocks.api.search.mockResolvedValue({
+      items: [itemA],
+      total: 1,
+      page: 1,
+      per_page: 24,
+    });
+    await renderLibrary("regular_member", {
+      capabilities: { ...capabilitiesFor("regular_member"), edit_library: false },
+    });
+    await screen.findByText("Item A");
+    expect(screen.queryByLabelText("Select Item A")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Apply tags" })).toBeNull();
   });
 
   it("supports remove semantics and entity tags from confirmed entities", async () => {
@@ -218,6 +325,11 @@ describe("LibraryPage", () => {
       "/api/items/video-1/download",
     );
     expect(dialog.textContent).not.toMatch(/candidate/i);
+
+    expect(within(dialog).getByRole("button", { name: "Close viewer" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Easter Vigil" })).toHaveFocus();
   });
 
   it("filters search with confirmed entities and clear filters resets them", async () => {

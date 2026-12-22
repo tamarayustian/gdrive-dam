@@ -42,7 +42,12 @@ export function BulkTagBar({
   useEffect(() => {
     setEntityId("");
     setError(null);
+    setSuccess(null);
   }, [kind]);
+
+  useEffect(() => {
+    setSuccess(null);
+  }, [selectedIds]);
 
   if (selectedIds.length === 0) return null;
 
@@ -170,7 +175,11 @@ export function BulkTagBar({
                   type="button"
                   className="seg-btn"
                   aria-pressed={operation === "add"}
-                  onClick={() => setOperation("add")}
+                  onClick={() => {
+                    setOperation("add");
+                    setError(null);
+                    setSuccess(null);
+                  }}
                   disabled={applying}
                 >
                   Add
@@ -179,7 +188,11 @@ export function BulkTagBar({
                   type="button"
                   className="seg-btn"
                   aria-pressed={operation === "remove"}
-                  onClick={() => setOperation("remove")}
+                  onClick={() => {
+                    setOperation("remove");
+                    setError(null);
+                    setSuccess(null);
+                  }}
                   disabled={applying}
                 >
                   Remove

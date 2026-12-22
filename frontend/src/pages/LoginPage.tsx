@@ -11,11 +11,12 @@ function queryDenialCode(): string | null {
 
 export function LoginPage() {
   const auth = useAuth();
-  const { status, deniedCode, error, refresh } = auth;
+  const { status, deniedCode, deniedMessage, error, refresh } = auth;
 
   const queryCode = queryDenialCode();
-  const denialCode = status === "denied" ? deniedCode ?? queryCode : queryCode;
-  const denied = Boolean(denialCode);
+  const isAuthDenied = status === "denied";
+  const denialCode = isAuthDenied ? deniedCode ?? queryCode : queryCode;
+  const denied = isAuthDenied || Boolean(queryCode);
   const disabled = denialCode === "account_disabled" || denialCode === "disabled";
 
   let denialTitle = "This account isn’t on the approved list";
@@ -37,6 +38,13 @@ export function LoginPage() {
     denialTitle = "Access was not granted";
     denialCopy =
       "Your account does not have permission for that area. Ask a library maintainer or leader if you need access.";
+  } else if (
+    isAuthDenied &&
+    (!denialCode || denialCode.startsWith("http_")) &&
+    deniedMessage
+  ) {
+    denialTitle = "Access was not granted";
+    denialCopy = deniedMessage;
   } else if (denialCode && denialCode !== "not_approved") {
     denialCopy =
       "Sign-in could not be completed for this account. Ask a library maintainer or leader to confirm your email is on the allowlist.";

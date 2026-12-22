@@ -27,6 +27,15 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "name" in error &&
+      (error as { name?: unknown }).name === "AbortError",
+  );
+}
+
 export interface ApiRequestInit extends Omit<RequestInit, "body"> {
   body?: BodyInit | Record<string, unknown> | unknown[] | null;
 }
@@ -198,7 +207,10 @@ export async function apiFetch<T = unknown>(
       body,
       credentials: "same-origin",
     });
-  } catch {
+  } catch (caught) {
+    if (init.signal?.aborted === true || isAbortError(caught)) {
+      throw caught;
+    }
     throw new ApiError(
       "We couldn’t reach the server. Check your connection and try again.",
       0,

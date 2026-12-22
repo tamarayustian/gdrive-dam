@@ -67,15 +67,13 @@ export function LibraryPage() {
   const [viewerId, setViewerId] = useState<string | null>(null);
 
   const requestSeq = useRef(0);
-  const searchTextRef = useRef(searchText);
-  const filtersRef = useRef(filters);
-  const pageRef = useRef(page);
-
-  useEffect(() => {
-    searchTextRef.current = searchText;
-    filtersRef.current = filters;
-    pageRef.current = page;
-  }, [searchText, filters, page]);
+  // Only successful searches update the applied query/filters/page; live draft
+  // inputs and stale/failed requests must never affect a later bulk refresh.
+  const appliedSearchRef = useRef<{
+    queryText: string;
+    filters: LibraryFilters;
+    page: number;
+  }>({ queryText: "", filters: EMPTY_FILTERS, page: 1 });
 
   const executeSearch = useCallback(
     async (
@@ -98,8 +96,14 @@ export function LibraryPage() {
           page: nextPage,
           per_page: PER_PAGE,
         };
+        const resultPage = safeResult.page || nextPage;
         setResponse(safeResult);
-        setPage(safeResult.page || nextPage);
+        setPage(resultPage);
+        appliedSearchRef.current = {
+          queryText,
+          filters: { ...nextFilters },
+          page: resultPage,
+        };
       } catch (caught) {
         if (seq !== requestSeq.current) return;
         setError(errorMessage(caught));
@@ -167,7 +171,8 @@ export function LibraryPage() {
   const closeViewer = useCallback(() => setViewerId(null), []);
 
   const handleBulkApplied = useCallback(async () => {
-    await executeSearch(searchTextRef.current, filtersRef.current, pageRef.current, {
+    const applied = appliedSearchRef.current;
+    await executeSearch(applied.queryText, applied.filters, applied.page, {
       keepSelection: true,
     });
   }, [executeSearch]);
@@ -192,7 +197,8 @@ export function LibraryPage() {
   };
 
   const handlePageChange = (nextPage: number) => {
-    void executeSearch(searchText, filters, nextPage);
+    const applied = appliedSearchRef.current;
+    void executeSearch(applied.queryText, applied.filters, nextPage);
   };
 
   if (!canUseLibrary) {
