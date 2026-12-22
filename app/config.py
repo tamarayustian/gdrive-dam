@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
     drive_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
     google_service_account_file: Path | None = None
+    google_drive_access_token: str = ""
+    drive_poll_seconds: int = 300
+    drive_sync_enabled: bool = True
 
     burst_shared_token: str = ""
     session_secret: str = ""

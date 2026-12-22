@@ -1,0 +1,499 @@
+"""Drive sync service: full scan, delta sync and indexing job discovery.
+
+State model for ``drive_items.status`` (constrained by the schema):
+- ``indexing``: discovered (new file, changed revision, or restore) and an
+  ``index_media`` job is queued/exists; pipeline Task 5 later sets ``ready`` or
+  ``failed``.
+- ``ready`` / ``failed``: owned by the indexing pipeline.
+- ``deleted``: file is missing, trashed, removed or no longer media; the row is
+  kept for history and derived data is hidden because it is no longer ``ready``.
+- ``active`` / ``trashed``: legacy schema states accepted on existing rows.
+
+Sync never downloads or persists original bytes. For a changed revision the
+old derived rows are left in place (hidden by ``status='indexing'``) so Task 5
+can delete/replace them atomically on reprocess.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Iterable, Protocol
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.config import Settings, get_settings
+from app.drive.base import DriveChange, DriveItemInfo, DriveSource
+from app.models import (
+    DriveItem,
+    DriveItemStatus,
+    DriveSyncState,
+    Job,
+    JobStatus,
+    utcnow,
+)
+
+logger = logging.getLogger(__name__)
+
+INDEX_JOB_TYPE = "index_media"
+INDEX_JOB_MAX_ATTEMPTS = 3
+MEDIA_MIME_PREFIXES = ("image/", "video/")
+
+# Values used in jobs.payload_json for index_media.
+PAYLOAD_KEYS = ("drive_file_id", "drive_id", "revision")
+
+
+@dataclass(frozen=True)
+class SyncStats:
+    scanned: int = 0
+    enqueued: int = 0
+    skipped: int = 0
+    next_page_token: str | None = None
+
+
+class JobQueue(Protocol):
+    """Queue protocol shared with Task 4's concrete JobQueue."""
+
+    def enqueue(
+        self,
+        type: str,
+        payload: dict[str, Any],
+        *,
+        dedupe_key: str | None = None,
+        priority: int = 50,
+        max_attempts: int = 3,
+        available_at: datetime | None = None,
+    ) -> Any: ...
+
+
+def media_type_for_mime(mime: str | None) -> str | None:
+    if not mime:
+        return None
+    lower = mime.lower()
+    if lower.startswith("image/"):
+        return "photo"
+    if lower.startswith("video/"):
+        return "video"
+    return None
+
+
+def _coerce_datetime(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _effective_revision(info: DriveItemInfo) -> str:
+    if info.revision is not None and str(info.revision) != "":
+        return str(info.revision)
+    if info.md5:
+        return info.md5
+    modified = _coerce_datetime(info.modified_time)
+    if modified is not None:
+        return modified.isoformat()
+    return "unknown"
+
+
+class DatabaseJobQueue:
+    """Minimal jobs-table queue using unique dedupe_key ON CONFLICT.
+
+    Task 4 replaces this with the full JobQueue while keeping the same
+    ``enqueue(type, payload, dedupe_key=..., max_attempts=...)`` contract.
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def enqueue(
+        self,
+        type: str,
+        payload: dict[str, Any],
+        *,
+        dedupe_key: str | None = None,
+        priority: int = 50,
+        max_attempts: int = 3,
+        available_at: datetime | None = None,
+    ) -> Job | None:
+        now = utcnow()
+        job_id = uuid.uuid4()
+        stmt = (
+            pg_insert(Job)
+            .values(
+                id=job_id,
+                type=type,
+                payload_json=payload,
+                dedupe_key=dedupe_key,
+                status=JobStatus.queued.value,
+                priority=priority,
+                attempts=0,
+                max_attempts=max_attempts,
+                available_at=available_at or now,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(index_elements=["dedupe_key"])
+            .returning(Job.id)
+        )
+        inserted_id = self.db.execute(stmt).scalar_one_or_none()
+        if inserted_id is None:
+            if dedupe_key is None:
+                return None
+            return self.db.scalar(select(Job).where(Job.dedupe_key == dedupe_key))
+        self.db.flush()
+        return self.db.get(Job, inserted_id)
+
+
+@dataclass
+class _SyncContext:
+    items: dict[str, DriveItem | None] = field(default_factory=dict)
+    pending: dict[str, tuple[dict[str, Any], str]] = field(default_factory=dict)
+    pending_keys: set[str] = field(default_factory=set)
+
+
+class SyncService:
+    """Discover Drive media and enqueue ``index_media`` jobs.
+
+    ``queue`` only needs the Task 4 enqueue protocol; when omitted a
+    :class:`DatabaseJobQueue` backed by ``db`` is used.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        source: DriveSource,
+        queue: JobQueue | None = None,
+        *,
+        settings: Settings | None = None,
+        drive_ids: Iterable[str] | None = None,
+    ) -> None:
+        self.db = db
+        self.source = source
+        self.queue: JobQueue = queue if queue is not None else DatabaseJobQueue(db)
+        self.settings = settings
+        self._drive_ids = list(drive_ids) if drive_ids is not None else None
+
+    # Configuration --------------------------------------------------------
+
+    def _configured_drive_ids(self) -> list[str]:
+        if self._drive_ids is not None:
+            return list(self._drive_ids)
+        if self.settings is not None:
+            return list(self.settings.drive_ids)
+        return list(get_settings().drive_ids)
+
+    # Item helpers ---------------------------------------------------------
+
+    def _get_item(self, ctx: _SyncContext, file_id: str) -> DriveItem | None:
+        if file_id in ctx.items:
+            return ctx.items[file_id]
+        item = self.db.scalar(
+            select(DriveItem).where(DriveItem.drive_file_id == file_id)
+        )
+        ctx.items[file_id] = item
+        return item
+
+    def _job_exists(self, ctx: _SyncContext, dedupe_key: str) -> bool:
+        if dedupe_key in ctx.pending_keys:
+            return True
+        return (
+            self.db.scalar(select(Job.id).where(Job.dedupe_key == dedupe_key))
+            is not None
+        )
+
+    def _set_pending(
+        self,
+        ctx: _SyncContext,
+        file_id: str,
+        payload: dict[str, Any],
+        dedupe_key: str,
+    ) -> None:
+        old = ctx.pending.pop(file_id, None)
+        if old is not None:
+            ctx.pending_keys.discard(old[1])
+        ctx.pending[file_id] = (payload, dedupe_key)
+        ctx.pending_keys.add(dedupe_key)
+
+    def _cancel_pending(self, ctx: _SyncContext, file_id: str) -> None:
+        old = ctx.pending.pop(file_id, None)
+        if old is not None:
+            ctx.pending_keys.discard(old[1])
+
+    def _mark_deleted(self, ctx: _SyncContext, file_id: str) -> None:
+        item = self._get_item(ctx, file_id)
+        if item is not None and item.status != DriveItemStatus.deleted.value:
+            item.status = DriveItemStatus.deleted.value
+        self._cancel_pending(ctx, file_id)
+
+    def _process_media(
+        self,
+        ctx: _SyncContext,
+        drive_id: str,
+        info: DriveItemInfo,
+    ) -> None:
+        file_id = info.file_id
+        mime = info.mime or ""
+        media_type = media_type_for_mime(mime)
+        if info.trashed or media_type is None:
+            self._mark_deleted(ctx, file_id)
+            return
+
+        revision = _effective_revision(info)
+        dedupe_key = f"{INDEX_JOB_TYPE}:{file_id}:{revision}"
+        payload = {
+            "drive_file_id": file_id,
+            "drive_id": drive_id,
+            "revision": revision,
+        }
+        item = self._get_item(ctx, file_id)
+        need_enqueue = False
+
+        if item is None:
+            item = DriveItem(
+                drive_file_id=file_id,
+                drive_id=drive_id,
+                name=info.name or file_id,
+                mime=mime,
+                size_bytes=info.size,
+                created_time=_coerce_datetime(info.created_time),
+                modified_time=_coerce_datetime(info.modified_time),
+                revision=revision,
+                md5=info.md5,
+                parent_path=info.parent_path,
+                media_type=media_type,
+                status=DriveItemStatus.indexing.value,
+            )
+            self.db.add(item)
+            ctx.items[file_id] = item
+            need_enqueue = True
+        else:
+            old_status = item.status
+            old_revision = item.revision
+            item.drive_id = drive_id
+            item.name = info.name or item.name or file_id
+            item.mime = mime
+            item.size_bytes = info.size
+            item.created_time = _coerce_datetime(info.created_time)
+            item.modified_time = _coerce_datetime(info.modified_time)
+            item.revision = revision
+            item.md5 = info.md5
+            item.parent_path = info.parent_path
+            item.media_type = media_type
+
+            if old_status == DriveItemStatus.deleted.value:
+                # File reappeared (or was restored from trash) after deletion.
+                existing_job = None
+                if self._job_exists(ctx, dedupe_key):
+                    existing_job = self.db.scalar(
+                        select(Job).where(Job.dedupe_key == dedupe_key)
+                    )
+                if existing_job is not None:
+                    if existing_job.status == JobStatus.succeeded.value:
+                        item.status = DriveItemStatus.ready.value
+                    elif existing_job.status == JobStatus.failed.value:
+                        item.status = DriveItemStatus.failed.value
+                    else:
+                        item.status = DriveItemStatus.indexing.value
+                    need_enqueue = False
+                else:
+                    item.status = DriveItemStatus.indexing.value
+                    item.last_error = None
+                    need_enqueue = True
+            elif old_revision == revision:
+                # Same revision already known (indexed, queued, failed, ...):
+                # refresh metadata only, never duplicate a job.
+                need_enqueue = False
+            else:
+                # New revision: deactivate old derived view until Task 5
+                # reprocesses and replaces derived artifacts/rows.
+                item.status = DriveItemStatus.indexing.value
+                item.indexed_at = None
+                item.last_error = None
+                item.visual_embedding = None
+                need_enqueue = True
+
+        if need_enqueue:
+            if self._job_exists(ctx, dedupe_key):
+                need_enqueue = False
+            else:
+                self._set_pending(ctx, file_id, payload, dedupe_key)
+                item.status = DriveItemStatus.indexing.value
+
+    def _soft_delete_missing(
+        self, ctx: _SyncContext, drive_id: str, seen_file_ids: set[str]
+    ) -> None:
+        rows = self.db.scalars(
+            select(DriveItem).where(
+                DriveItem.drive_id == drive_id,
+                DriveItem.status != DriveItemStatus.deleted.value,
+            )
+        ).all()
+        for row in rows:
+            if row.drive_file_id not in seen_file_ids:
+                row.status = DriveItemStatus.deleted.value
+                self._cancel_pending(ctx, row.drive_file_id)
+
+    def _flush_pending(self, ctx: _SyncContext) -> int:
+        enqueued = 0
+        for payload, dedupe_key in ctx.pending.values():
+            self.queue.enqueue(
+                INDEX_JOB_TYPE,
+                payload,
+                dedupe_key=dedupe_key,
+                max_attempts=INDEX_JOB_MAX_ATTEMPTS,
+            )
+            enqueued += 1
+        return enqueued
+
+    # Public sync operations ----------------------------------------------
+
+    def full_scan(self, drive_id: str) -> SyncStats:
+        ctx = _SyncContext()
+        scanned = 0
+        try:
+            start_token = self.source.get_start_page_token(drive_id)
+            token_value = str(start_token) if start_token is not None else None
+            seen_media: set[str] = set()
+            page_token: str | None = None
+            seen_tokens: set[str] = set()
+
+            while True:
+                items, next_token = self.source.list_media(
+                    drive_id, page_token=page_token
+                )
+                for info in items:
+                    scanned += 1
+                    if (
+                        media_type_for_mime(info.mime) is not None
+                        and not info.trashed
+                    ):
+                        seen_media.add(info.file_id)
+                    self._process_media(ctx, drive_id, info)
+                if not next_token:
+                    break
+                next_token = str(next_token)
+                if next_token == page_token or next_token in seen_tokens:
+                    raise RuntimeError(
+                        f"Drive pagination did not advance for {drive_id}"
+                    )
+                seen_tokens.add(next_token)
+                page_token = next_token
+
+            self._soft_delete_missing(ctx, drive_id, seen_media)
+
+            now = utcnow()
+            state = self.db.get(DriveSyncState, drive_id)
+            if state is None:
+                state = DriveSyncState(drive_id=drive_id)
+                self.db.add(state)
+            state.page_token = token_value
+            state.last_sync_at = now
+            state.last_full_scan_at = now
+
+            enqueued = self._flush_pending(ctx)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        skipped = max(scanned - enqueued, 0)
+        return SyncStats(
+            scanned=scanned,
+            enqueued=enqueued,
+            skipped=skipped,
+            next_page_token=token_value,
+        )
+
+    def sync_delta(self, drive_id: str) -> SyncStats:
+        ctx = _SyncContext()
+        try:
+            state = self.db.get(DriveSyncState, drive_id)
+            if state is None or not state.page_token:
+                start_token = self.source.get_start_page_token(drive_id)
+                now = utcnow()
+                if state is None:
+                    state = DriveSyncState(drive_id=drive_id)
+                    self.db.add(state)
+                state.page_token = (
+                    str(start_token) if start_token is not None else None
+                )
+                state.last_sync_at = now
+                self.db.commit()
+                return SyncStats(
+                    scanned=0,
+                    enqueued=0,
+                    skipped=0,
+                    next_page_token=state.page_token,
+                )
+
+            start_token = state.page_token
+            changes, next_token = self.source.get_changes(
+                drive_id, start_token
+            )
+            scanned = len(changes)
+            for change in changes:
+                file_id = change.file_id
+                if file_id is None and change.item is not None:
+                    file_id = change.item.file_id
+                if change.kind == "delete" or (
+                    change.item is not None and change.item.trashed
+                ):
+                    if file_id is not None:
+                        self._mark_deleted(ctx, file_id)
+                    continue
+                if change.kind != "upsert" or change.item is None:
+                    continue
+                self._process_media(ctx, drive_id, change.item)
+
+            new_token = next_token if next_token is not None else state.page_token
+            if new_token is not None:
+                new_token = str(new_token)
+            state.page_token = new_token
+            state.last_sync_at = utcnow()
+
+            enqueued = self._flush_pending(ctx)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        skipped = max(scanned - enqueued, 0)
+        return SyncStats(
+            scanned=scanned,
+            enqueued=enqueued,
+            skipped=skipped,
+            next_page_token=new_token,
+        )
+
+    def run_poll_step(self) -> dict[str, SyncStats]:
+        summary: dict[str, SyncStats] = {}
+        for drive_id in self._configured_drive_ids():
+            try:
+                state = self.db.get(DriveSyncState, drive_id)
+                if state is None or state.last_full_scan_at is None:
+                    stats = self.full_scan(drive_id)
+                else:
+                    stats = self.sync_delta(drive_id)
+                summary[drive_id] = stats
+            except Exception:
+                logger.exception("Drive sync failed for %s", drive_id)
+                self.db.rollback()
+                summary[drive_id] = SyncStats()
+        return summary

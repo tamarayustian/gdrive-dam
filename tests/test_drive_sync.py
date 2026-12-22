@@ -1,0 +1,1011 @@
+"""Offline tests for Drive source abstraction, sync service and polling loop."""
+
+from __future__ import annotations
+
+import io
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, BinaryIO
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.config import Settings, get_settings
+from app.drive.base import DriveChange, DriveItemInfo
+from app.drive.google import (
+    DriveConfigurationError,
+    GoogleDriveSource,
+    _GoogleDownloadStream,
+)
+from app.drive.loop import DriveSyncLoop, run_forever
+from app.drive.sync import (
+    DatabaseJobQueue,
+    SyncService,
+    SyncStats,
+)
+from app.main import app
+from app.models import (
+    AutoAnnotation,
+    DriveItem,
+    DriveSyncState,
+    Job,
+)
+
+# ---------------------------------------------------------------------------
+# Test fakes / builders
+# ---------------------------------------------------------------------------
+
+
+def _iso(value: str = "2026-01-02T03:04:05Z") -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def jpg(file_id: str, *, rev: str = "1", drive_id: str = "drive-main", **kwargs: Any) -> DriveItemInfo:
+    defaults: dict[str, Any] = {
+        "file_id": file_id,
+        "drive_id": drive_id,
+        "name": f"{file_id}.jpg",
+        "mime": "image/jpeg",
+        "size": 1024,
+        "created_time": _iso(),
+        "modified_time": _iso(),
+        "revision": rev,
+        "md5": f"md5-{file_id}-{rev}",
+        "parent_path": "/Media",
+        "trashed": False,
+    }
+    defaults.update(kwargs)
+    return DriveItemInfo(**defaults)
+
+
+def mp4(file_id: str, *, rev: str = "1", drive_id: str = "drive-main", **kwargs: Any) -> DriveItemInfo:
+    defaults = jpg(
+        file_id,
+        rev=rev,
+        drive_id=drive_id,
+        name=f"{file_id}.mp4",
+        mime="video/mp4",
+        size=4096,
+        **kwargs,
+    )
+    return defaults
+
+
+def pdf(file_id: str, *, drive_id: str = "drive-main", **kwargs: Any) -> DriveItemInfo:
+    defaults: dict[str, Any] = {
+        "file_id": file_id,
+        "drive_id": drive_id,
+        "name": f"{file_id}.pdf",
+        "mime": "application/pdf",
+        "size": 500,
+        "created_time": _iso(),
+        "modified_time": _iso(),
+        "revision": "doc-1",
+        "md5": f"md5-{file_id}",
+        "parent_path": "/Docs",
+        "trashed": False,
+    }
+    defaults.update(kwargs)
+    return DriveItemInfo(**defaults)
+
+
+def trashed(item: DriveItemInfo) -> DriveItemInfo:
+    return replace(item, trashed=True)
+
+
+class FakeDriveSource:
+    """In-memory, paginated fake of the DriveSource protocol."""
+
+    def __init__(self, *, page_size: int = 2, change_page_size: int | None = None) -> None:
+        self.drives: dict[str, dict[str, DriveItemInfo]] = {}
+        self.changes: dict[str, list[DriveChange]] = {}
+        self.page_size = page_size
+        self.change_page_size = change_page_size
+        self.download_calls: list[str] = []
+        self.list_calls: list[tuple[str, str | None]] = []
+        self.change_calls: list[tuple[str, str]] = []
+        self.start_token_calls: list[str] = []
+        self.fail_list_drives: set[str] = set()
+        self.fail_changes_drives: set[str] = set()
+        self.fail_start_token_drives: set[str] = set()
+        self.fail_list_after_page: dict[str, int] = {}
+
+    def _ensure(self, drive_id: str) -> None:
+        self.drives.setdefault(drive_id, {})
+        self.changes.setdefault(drive_id, [])
+
+    def add(self, item: DriveItemInfo) -> None:
+        """Add/replace a snapshot item without recording a delta change."""
+        self._ensure(item.drive_id)
+        self.drives[item.drive_id][item.file_id] = item
+
+    def upload(self, item: DriveItemInfo) -> None:
+        """Simulate creating/updating a file, recording an upsert change."""
+        self._ensure(item.drive_id)
+        self.drives[item.drive_id][item.file_id] = item
+        self.changes[item.drive_id].append(
+            DriveChange(kind="upsert", item=item, file_id=item.file_id)
+        )
+
+    def delete(self, drive_id: str, file_id: str) -> None:
+        self._ensure(drive_id)
+        self.drives[drive_id].pop(file_id, None)
+        self.changes[drive_id].append(
+            DriveChange(kind="delete", item=None, file_id=file_id)
+        )
+
+    def remove_without_change(self, drive_id: str, file_id: str) -> None:
+        self._ensure(drive_id)
+        self.drives[drive_id].pop(file_id, None)
+
+    # DriveSource protocol -------------------------------------------------
+
+    def list_media(
+        self, drive_id: str, page_token: str | None = None
+    ) -> tuple[list[DriveItemInfo], str | None]:
+        if drive_id in self.fail_list_drives:
+            raise RuntimeError(f"list failed for {drive_id}")
+        self._ensure(drive_id)
+        self.list_calls.append((drive_id, page_token))
+        offset = 0 if page_token is None else int(page_token.removeprefix("list:"))
+        if page_token is not None:
+            page_index = offset // self.page_size
+            if page_index >= self.fail_list_after_page.get(drive_id, 10**9):
+                raise RuntimeError(f"list failed mid-pagination for {drive_id}")
+        items = list(self.drives[drive_id].values())
+        page = items[offset : offset + self.page_size]
+        next_offset = offset + self.page_size
+        next_token = f"list:{next_offset}" if next_offset < len(items) else None
+        return page, next_token
+
+    def get_changes(
+        self, drive_id: str, start_page_token: str
+    ) -> tuple[list[DriveChange], str | None]:
+        if drive_id in self.fail_changes_drives:
+            raise RuntimeError(f"changes failed for {drive_id}")
+        self._ensure(drive_id)
+        self.change_calls.append((drive_id, start_page_token))
+        offset = int(start_page_token.removeprefix("change:"))
+        all_changes = self.changes[drive_id]
+        if self.change_page_size is None:
+            return list(all_changes[offset:]), f"change:{len(all_changes)}"
+        # The protocol returns a full batch plus the next start token; a
+        # paginated source still has to return everything it fetched.
+        batch = all_changes[offset : offset + self.change_page_size]
+        next_index = offset + len(batch)
+        return list(batch), f"change:{next_index}"
+
+    def get_start_page_token(self, drive_id: str) -> str:
+        if drive_id in self.fail_start_token_drives:
+            raise RuntimeError(f"start token failed for {drive_id}")
+        self._ensure(drive_id)
+        self.start_token_calls.append(drive_id)
+        return f"change:{len(self.changes[drive_id])}"
+
+    def download(self, file_id: str) -> BinaryIO:
+        self.download_calls.append(file_id)
+        return io.BytesIO(b"original-bytes")
+
+
+@dataclass
+class FakeQueue:
+    jobs: list[SimpleNamespace] = field(default_factory=list)
+    enqueue_calls: int = 0
+    fail_next: bool = False
+
+    def enqueue(
+        self,
+        type: str,
+        payload: dict[str, Any],
+        *,
+        dedupe_key: str | None = None,
+        max_attempts: int = 3,
+    ) -> SimpleNamespace | None:
+        self.enqueue_calls += 1
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("queue unavailable")
+        if dedupe_key is not None:
+            for existing in self.jobs:
+                if existing.dedupe_key == dedupe_key:
+                    return existing
+        job = SimpleNamespace(
+            type=type,
+            payload=payload,
+            dedupe_key=dedupe_key,
+            max_attempts=max_attempts,
+        )
+        self.jobs.append(job)
+        return job
+
+
+@pytest.fixture
+def fake_source() -> FakeDriveSource:
+    return FakeDriveSource()
+
+
+@pytest.fixture
+def queue() -> FakeQueue:
+    return FakeQueue()
+
+
+def _get_state(db_session, drive_id: str = "drive-main") -> DriveSyncState | None:
+    db_session.expire_all()
+    return db_session.get(DriveSyncState, drive_id)
+
+
+def _items(db_session) -> dict[str, DriveItem]:
+    db_session.expire_all()
+    return {
+        item.drive_file_id: item
+        for item in db_session.scalars(select(DriveItem)).all()
+    }
+
+
+# ---------------------------------------------------------------------------
+# full_scan
+# ---------------------------------------------------------------------------
+
+
+def test_full_scan_enqueues_only_media_and_dedupes(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    fake_source.add(pdf("f2"))
+    fake_source.add(trashed(jpg("f3")))
+
+    service = SyncService(db_session, fake_source, queue)
+    stats = service.full_scan("drive-main")
+
+    assert isinstance(stats, SyncStats)
+    assert (stats.scanned, stats.enqueued, stats.skipped) == (3, 1, 2)
+    assert stats.next_page_token == "change:0"
+
+    assert len(queue.jobs) == 1
+    job = queue.jobs[0]
+    assert job.type == "index_media"
+    assert job.payload == {
+        "drive_file_id": "f1",
+        "drive_id": "drive-main",
+        "revision": "1",
+    }
+    assert job.dedupe_key == "index_media:f1:1"
+    assert job.max_attempts == 3
+
+    items = _items(db_session)
+    assert set(items) == {"f1"}
+    f1 = items["f1"]
+    assert f1.media_type == "photo"
+    assert f1.status == "indexing"
+    assert f1.drive_id == "drive-main"
+    assert f1.name == "f1.jpg"
+    assert f1.mime == "image/jpeg"
+    assert f1.size_bytes == 1024
+    assert f1.revision == "1"
+    assert f1.md5 == "md5-f1-1"
+    assert f1.parent_path == "/Media"
+    assert f1.created_time == _iso()
+    assert f1.modified_time == _iso()
+
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == "change:0"
+    assert state.last_sync_at is not None
+    assert state.last_full_scan_at is not None
+
+    # No originals are downloaded or persisted by sync.
+    assert fake_source.download_calls == []
+    assert not settings.derived_root.exists()
+
+    # Rerun with the same revision is a no-op.
+    stats2 = service.full_scan("drive-main")
+    assert (stats2.scanned, stats2.enqueued, stats2.skipped) == (3, 0, 3)
+    assert len(queue.jobs) == 1
+    assert queue.enqueue_calls == 1
+    assert _items(db_session)["f1"].status == "indexing"
+
+    # Simulate the pipeline having completed indexing, then a new revision.
+    f1_row = _items(db_session)["f1"]
+    f1_row.status = "ready"
+    f1_row.indexed_at = _iso()
+    f1_row.visual_embedding = [0.1] * 512
+    db_session.add(
+        AutoAnnotation(
+            item_id=f1_row.id,
+            description="old caption",
+            embedding=[0.1] * 512,
+            model="fake",
+            prompt_version="1",
+        )
+    )
+    db_session.commit()
+    fake_source.add(jpg("f1", rev="2"))
+
+    stats3 = service.full_scan("drive-main")
+    assert (stats3.scanned, stats3.enqueued, stats3.skipped) == (3, 1, 2)
+    assert len(queue.jobs) == 2
+    new_job = queue.jobs[1]
+    assert new_job.payload["revision"] == "2"
+    assert new_job.dedupe_key == "index_media:f1:2"
+    assert new_job.max_attempts == 3
+
+    f1 = _items(db_session)["f1"]
+    assert f1.revision == "2"
+    assert f1.status == "indexing"
+    assert f1.indexed_at is None
+    assert f1.visual_embedding is None
+    # Old derived annotation rows stay for Task 5 to replace/delete; they are
+    # deactivated because the item is no longer `ready`.
+    assert db_session.scalar(
+        select(AutoAnnotation).where(AutoAnnotation.item_id == f1.id)
+    ) is not None
+
+
+def test_full_scan_accepts_video_and_paginates(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.page_size = 1
+    fake_source.add(jpg("p1", rev="1"))
+    fake_source.add(mp4("v1", rev="1"))
+    fake_source.add(pdf("doc1"))
+    fake_source.add(trashed(mp4("v2", rev="1")))
+
+    stats = SyncService(db_session, fake_source, queue).full_scan("drive-main")
+    assert (stats.scanned, stats.enqueued, stats.skipped) == (4, 2, 2)
+    assert len(fake_source.list_calls) == 4
+    assert [call[1] for call in fake_source.list_calls] == [
+        None,
+        "list:1",
+        "list:2",
+        "list:3",
+    ]
+    assert {j.payload["drive_file_id"] for j in queue.jobs} == {"p1", "v1"}
+    items = _items(db_session)
+    assert items["p1"].media_type == "photo"
+    assert items["v1"].media_type == "video"
+    assert items["v1"].name == "v1.mp4"
+
+
+def test_full_scan_soft_deletes_missing_and_trashed_and_restores(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    fake_source.add(jpg("f2", rev="1"))
+    service = SyncService(db_session, fake_source, queue)
+
+    first = service.full_scan("drive-main")
+    assert (first.scanned, first.enqueued) == (2, 2)
+    assert len(queue.jobs) == 2
+
+    # f1 disappears from the drive; f2 is now trashed and returned in listing.
+    fake_source.remove_without_change("drive-main", "f1")
+    fake_source.add(trashed(jpg("f2", rev="1")))
+
+    second = service.full_scan("drive-main")
+    assert (second.scanned, second.enqueued, second.skipped) == (1, 0, 1)
+    assert len(queue.jobs) == 2
+    items = _items(db_session)
+    assert set(items) == {"f1", "f2"}
+    assert items["f1"].status == "deleted"
+    assert items["f2"].status == "deleted"
+
+    # A new revision reappears after deletion: restore and enqueue.
+    fake_source.add(jpg("f2", rev="2"))
+    third = service.full_scan("drive-main")
+    assert third.enqueued == 1
+    assert len(queue.jobs) == 3
+    assert queue.jobs[-1].dedupe_key == "index_media:f2:2"
+    items = _items(db_session)
+    assert items["f2"].status == "indexing"
+    assert items["f2"].revision == "2"
+    assert items["f1"].status == "deleted"
+
+
+def test_full_scan_error_rolls_back_state_and_items(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1"))
+    fake_source.add(jpg("f2"))
+    fake_source.add(jpg("f3"))
+    fake_source.fail_list_after_page["drive-main"] = 1
+
+    service = SyncService(db_session, fake_source, queue)
+    with pytest.raises(RuntimeError, match="mid-pagination"):
+        service.full_scan("drive-main")
+
+    assert _get_state(db_session) is None
+    assert _items(db_session) == {}
+    assert queue.jobs == []
+    assert queue.enqueue_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# sync_delta
+# ---------------------------------------------------------------------------
+
+
+def test_delta_without_token_initializes_start_token(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    stats = SyncService(db_session, fake_source, queue).sync_delta("drive-main")
+
+    assert stats == SyncStats(0, 0, 0, "change:0")
+    assert fake_source.start_token_calls == ["drive-main"]
+    assert fake_source.change_calls == []
+    assert queue.jobs == []
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == "change:0"
+    assert state.last_sync_at is not None
+    assert state.last_full_scan_at is None
+
+
+def test_delta_upsert_modify_delete_and_ignores_non_media(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    fake_source.add(jpg("gone", rev="1"))
+    service = SyncService(db_session, fake_source, queue)
+    initial = service.full_scan("drive-main")
+    assert initial.enqueued == 2
+    assert len(queue.jobs) == 2
+    state_before = _get_state(db_session)
+    full_scan_at = state_before.last_full_scan_at
+
+    fake_source.upload(jpg("new", rev="1"))
+    fake_source.upload(jpg("f1", rev="2"))
+    fake_source.upload(pdf("doc-new"))
+    fake_source.delete("drive-main", "gone")
+
+    stats = service.sync_delta("drive-main")
+    assert stats.scanned == 4
+    assert stats.enqueued == 2
+    assert stats.skipped == 2
+    assert stats.next_page_token == "change:4"
+    assert len(queue.jobs) == 4
+    keys = {j.dedupe_key for j in queue.jobs}
+    assert "index_media:new:1" in keys
+    assert "index_media:f1:2" in keys
+
+    items = _items(db_session)
+    assert items["new"].status == "indexing"
+    assert items["new"].media_type == "photo"
+    assert items["f1"].status == "indexing"
+    assert items["f1"].revision == "2"
+    assert items["gone"].status == "deleted"
+    assert "doc-new" not in items
+
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == "change:4"
+    assert state.last_full_scan_at == full_scan_at
+    assert state.last_sync_at >= state_before.last_sync_at
+
+    # Trashed upserts from the change feed soft-delete too, and cancel pending.
+    fake_source.upload(trashed(jpg("new", rev="2")))
+    stats2 = service.sync_delta("drive-main")
+    assert stats2.scanned == 1
+    assert stats2.enqueued == 0
+    assert stats2.next_page_token == "change:5"
+    assert len(queue.jobs) == 4
+    items = _items(db_session)
+    assert items["new"].status == "deleted"
+
+
+def test_delta_non_media_only_and_deduped_same_revision(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    service = SyncService(db_session, fake_source, queue)
+    first = service.sync_delta("drive-main")
+    assert first.next_page_token == "change:0"
+
+    fake_source.upload(pdf("d1"))
+    fake_source.upload(mp4("v1", rev="1"))
+    stats = service.sync_delta("drive-main")
+    assert (stats.scanned, stats.enqueued, stats.skipped) == (2, 1, 1)
+    assert queue.jobs[-1].payload["drive_file_id"] == "v1"
+
+    # Same revision uploaded again in a later delta is not re-enqueued.
+    fake_source.upload(mp4("v1", rev="1"))
+    stats2 = service.sync_delta("drive-main")
+    assert (stats2.scanned, stats2.enqueued, stats2.skipped) == (1, 0, 1)
+    assert len(queue.jobs) == 1
+
+
+def test_delta_errors_leave_token_untouched(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue)
+    service.full_scan("drive-main")
+    assert len(queue.jobs) == 1
+    state = _get_state(db_session)
+    assert state is not None
+    token_before = state.page_token
+    sync_before = state.last_sync_at
+
+    # Source failure.
+    fake_source.fail_changes_drives.add("drive-main")
+    fake_source.upload(jpg("new", rev="1"))
+    with pytest.raises(RuntimeError, match="changes failed"):
+        service.sync_delta("drive-main")
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == token_before
+    assert state.last_sync_at == sync_before
+    assert len(queue.jobs) == 1
+    assert "new" not in _items(db_session)
+
+    # Queue failure while processing a valid change rolls back item + state.
+    fake_source.fail_changes_drives.clear()
+    queue.fail_next = True
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        service.sync_delta("drive-main")
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == token_before
+    assert state.last_sync_at == sync_before
+    assert len(queue.jobs) == 1
+    assert "new" not in _items(db_session)
+
+    # Initial token fetch failure leaves no state row behind.
+    db_session.query(DriveSyncState).delete()
+    db_session.commit()
+    fake_source.fail_start_token_drives.add("drive-main")
+    with pytest.raises(RuntimeError, match="start token failed"):
+        service.sync_delta("drive-main")
+    assert _get_state(db_session) is None
+
+
+def test_delta_pagination_token_is_persisted(
+    db_session, queue: FakeQueue
+) -> None:
+    source = FakeDriveSource(page_size=1, change_page_size=1)
+    source.add(jpg("f1"))
+    service = SyncService(db_session, source, queue)
+    service.full_scan("drive-main")
+
+    source.upload(jpg("f2"))
+    source.upload(jpg("f3"))
+    stats = service.sync_delta("drive-main")
+    # Fake changes source returns one change and the next start token;
+    # the token returned by the source is persisted.
+    assert stats.scanned == 1
+    assert stats.enqueued == 1
+    assert stats.next_page_token == "change:1"
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == "change:1"
+
+
+# ---------------------------------------------------------------------------
+# run_poll_step / DatabaseJobQueue
+# ---------------------------------------------------------------------------
+
+
+def test_run_poll_step_full_scan_then_delta_and_error_isolation(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings.drive_ids = ["drive-main", "drive-other"]
+    fake_source.add(jpg("f1"))
+    fake_source.add(jpg("other-1", drive_id="drive-other"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+
+    first = service.run_poll_step()
+    assert set(first) == {"drive-main", "drive-other"}
+    assert first["drive-main"].enqueued == 1
+    assert first["drive-other"].enqueued == 1
+    state = _get_state(db_session, "drive-main")
+    assert state is not None and state.last_full_scan_at is not None
+
+    # Next poll uses delta and discovers the new upload automatically.
+    fake_source.upload(jpg("f2"))
+    second = service.run_poll_step()
+    assert second["drive-main"].enqueued == 1
+    assert second["drive-main"].scanned == 1
+    assert second["drive-other"].enqueued == 0
+
+    # A failure on one drive does not abort the other and does not corrupt state.
+    main_token = _get_state(db_session, "drive-main").page_token
+    fake_source.upload(jpg("f3"))
+    fake_source.fail_changes_drives.add("drive-main")
+    fake_source.upload(jpg("other-2", drive_id="drive-other"))
+    third = service.run_poll_step()
+    assert third["drive-main"] == SyncStats(0, 0, 0, None)
+    assert third["drive-other"].enqueued == 1
+    main_state = _get_state(db_session, "drive-main")
+    assert main_state is not None
+    assert main_state.page_token == main_token
+    assert "f3" not in _items(db_session)
+    assert "failed" in caplog.text or "Drive sync failed" in caplog.text
+
+
+def test_run_poll_step_initial_delta_state_without_full_scan_runs_full_scan(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    init = service.sync_delta("drive-main")
+    assert init.next_page_token == "change:0"
+    assert _get_state(db_session).last_full_scan_at is None
+
+    summary = service.run_poll_step()
+    assert summary["drive-main"].enqueued == 1
+    assert _get_state(db_session).last_full_scan_at is not None
+
+
+def test_database_job_queue_dedupes_on_conflict(db_session) -> None:
+    queue = DatabaseJobQueue(db_session)
+    payload = {"drive_file_id": "f1", "drive_id": "drive-main", "revision": "1"}
+
+    job = queue.enqueue(
+        "index_media", payload, dedupe_key="index_media:f1:1", max_attempts=3
+    )
+    assert job is not None
+    assert job.type == "index_media"
+    assert job.payload_json == payload
+    assert job.dedupe_key == "index_media:f1:1"
+    assert job.status == "queued"
+    assert job.max_attempts == 3
+    db_session.commit()
+
+    duplicate = queue.enqueue(
+        "index_media", payload, dedupe_key="index_media:f1:1", max_attempts=3
+    )
+    assert duplicate is not None
+    assert duplicate.id == job.id
+    db_session.commit()
+    rows = db_session.scalars(select(Job).where(Job.dedupe_key == "index_media:f1:1")).all()
+    assert len(rows) == 1
+
+
+# ---------------------------------------------------------------------------
+# Loop / lifespan
+# ---------------------------------------------------------------------------
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not met before timeout")
+
+
+def test_drive_sync_loop_start_stop_with_fake_source(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    fake_source.add(jpg("f1"))
+    loop = DriveSyncLoop(
+        settings,
+        source=fake_source,
+        queue_factory=lambda db: queue,
+        poll_seconds=0.05,
+    )
+    assert loop.running is False
+    loop.start()
+    try:
+        assert loop.running is True
+        _wait_until(
+            lambda: db_session.scalar(
+                select(DriveSyncState).where(DriveSyncState.drive_id == "drive-main")
+            )
+            is not None,
+        )
+        _wait_until(lambda: len(queue.jobs) == 1)
+    finally:
+        loop.stop(timeout=3.0)
+    assert loop.running is False
+    assert queue.jobs[0].payload == {
+        "drive_file_id": "f1",
+        "drive_id": "drive-main",
+        "revision": "1",
+    }
+    assert fake_source.download_calls == []
+    assert not settings.derived_root.exists()
+
+    # Stop is idempotent and loop can be started again.
+    loop.stop()
+    loop.start()
+    try:
+        assert loop.running is True
+    finally:
+        loop.stop(timeout=3.0)
+    assert loop.running is False
+
+
+def test_run_forever_returns_immediately_when_stopped(
+    monkeypatch, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    stop_event = threading.Event()
+    stop_event.set()
+    run_forever(
+        stop_event,
+        settings=settings,
+        source=fake_source,
+        queue_factory=lambda db: queue,
+        poll_seconds=0.05,
+    )
+    assert queue.jobs == []
+    assert fake_source.list_calls == []
+
+
+def test_lifespan_exposes_drive_loop_and_disabled_without_credentials(
+    client: TestClient,
+) -> None:
+    loop = client.app.state.drive_loop
+    assert isinstance(loop, DriveSyncLoop)
+    assert loop.running is False
+    loop.stop()
+
+
+def test_lifespan_starts_and_stops_loop_with_injected_fake(
+    monkeypatch,
+    db_session,
+    fake_source: FakeDriveSource,
+    queue: FakeQueue,
+    settings: Settings,
+) -> None:
+    settings.drive_ids = ["drive-main"]
+    settings.google_drive_access_token = "fake-token"
+    settings.drive_sync_enabled = True
+    fake_source.add(jpg("f1"))
+
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.main.DriveSyncLoop",
+        lambda cfg: DriveSyncLoop(
+            cfg,
+            source=fake_source,
+            queue_factory=lambda db: queue,
+            poll_seconds=0.05,
+        ),
+    )
+    with TestClient(app, base_url="https://testserver") as test_client:
+        loop = test_client.app.state.drive_loop
+        assert loop.running is True
+        _wait_until(lambda: len(queue.jobs) == 1)
+    assert loop.running is False
+    assert queue.jobs[0].dedupe_key == "index_media:f1:1"
+    assert not settings.derived_root.exists()
+
+
+# ---------------------------------------------------------------------------
+# GoogleDriveSource (offline, injected fake API client)
+# ---------------------------------------------------------------------------
+
+
+def test_google_drive_source_lazy_constructor_without_credentials(
+    settings: Settings, tmp_path: Path
+) -> None:
+    settings.google_service_account_file = None
+    settings.google_drive_access_token = ""
+    source = GoogleDriveSource(settings)  # must not raise or import/network
+    with pytest.raises(DriveConfigurationError, match="credentials are not configured"):
+        source.get_start_page_token("drive-main")
+    with pytest.raises(DriveConfigurationError, match="credentials are not configured"):
+        source.list_media("drive-main")
+    with pytest.raises(DriveConfigurationError, match="credentials are not configured"):
+        source.get_changes("drive-main", "tok")
+    with pytest.raises(DriveConfigurationError, match="credentials are not configured"):
+        source.download("f1")
+
+    missing = GoogleDriveSource(
+        Settings(_env_file=None, google_service_account_file=tmp_path / "missing.json")
+    )
+    with pytest.raises(DriveConfigurationError, match="not found"):
+        missing.list_media("drive-main")
+
+
+class _FakeRequest:
+    def __init__(self, response: dict[str, Any]) -> None:
+        self.response = response
+
+    def execute(self) -> dict[str, Any]:
+        return self.response
+
+
+class _FakeFilesResource:
+    def __init__(self, client: "_FakeGoogleClient") -> None:
+        self.client = client
+
+    def list(self, **kwargs: Any) -> _FakeRequest:
+        self.client.file_list_calls.append(kwargs)
+        page = kwargs.get("pageToken", "page-1")
+        return _FakeRequest(self.client.file_pages[page])
+
+    def get(self, **kwargs: Any) -> _FakeRequest:
+        self.client.file_get_calls.append(kwargs)
+        return _FakeRequest(self.client.parents[kwargs["fileId"]])
+
+    def get_media(self, **kwargs: Any) -> Any:
+        self.client.media_calls.append(kwargs)
+        return f"media-request:{kwargs['fileId']}"
+
+
+class _FakeChangesResource:
+    def __init__(self, client: "_FakeGoogleClient") -> None:
+        self.client = client
+
+    def list(self, **kwargs: Any) -> _FakeRequest:
+        self.client.change_list_calls.append(kwargs)
+        page = kwargs["pageToken"]
+        return _FakeRequest(self.client.change_pages[page])
+
+    def getStartPageToken(self, **kwargs: Any) -> _FakeRequest:
+        self.client.start_token_calls.append(kwargs)
+        return _FakeRequest({"startPageToken": self.client.start_token_value})
+
+
+class _FakeGoogleClient:
+    def __init__(self) -> None:
+        self.file_pages: dict[str, dict[str, Any]] = {}
+        self.change_pages: dict[str, dict[str, Any]] = {}
+        self.parents: dict[str, dict[str, Any]] = {}
+        self.start_token_value = "start-1"
+        self.file_list_calls: list[dict[str, Any]] = []
+        self.file_get_calls: list[dict[str, Any]] = []
+        self.change_list_calls: list[dict[str, Any]] = []
+        self.start_token_calls: list[dict[str, Any]] = []
+        self.media_calls: list[dict[str, Any]] = []
+        self._files = _FakeFilesResource(self)
+        self._changes = _FakeChangesResource(self)
+
+    def files(self) -> _FakeFilesResource:
+        return self._files
+
+    def changes(self) -> _FakeChangesResource:
+        return self._changes
+
+
+def test_google_drive_source_maps_list_changes_and_tokens(
+    settings: Settings,
+) -> None:
+    client = _FakeGoogleClient()
+    raw_file = {
+        "id": "g1",
+        "name": "clip.jpg",
+        "mimeType": "image/jpeg",
+        "size": "2048",
+        "createdTime": "2026-01-01T00:00:00Z",
+        "modifiedTime": "2026-01-02T00:00:00Z",
+        "version": "7",
+        "md5Checksum": "abc123",
+        "parents": ["folder-1"],
+        "trashed": False,
+    }
+    client.file_pages = {
+        "page-1": {"files": [raw_file], "nextPageToken": "page-2"},
+        "page-2": {
+            "files": [
+                {
+                    "id": "g2",
+                    "name": "movie.mp4",
+                    "mimeType": "video/mp4",
+                    "size": "99",
+                    "version": "3",
+                    "md5Checksum": "def456",
+                    "parents": [],
+                }
+            ]
+        },
+    }
+    client.parents = {"folder-1": {"id": "folder-1", "name": "Media", "parents": []}}
+    client.change_pages = {
+        "start-1": {
+            "changes": [
+                {"changeType": "file", "fileId": "g2", "file": {**raw_file, "id": "g2"}},
+                {"changeType": "file", "fileId": "gone", "removed": True},
+                {
+                    "changeType": "file",
+                    "fileId": "trashed-file",
+                    "file": {"id": "trashed-file", "name": "old.jpg", "mimeType": "image/jpeg", "trashed": True},
+                },
+                {"changeType": "drive", "fileId": "drive-level"},
+            ],
+            "nextPageToken": "change-page-2",
+        },
+        "change-page-2": {
+            "changes": [
+                {"changeType": "file", "fileId": "g3", "file": {**raw_file, "id": "g3", "parents": []}}
+            ],
+            "newStartPageToken": "start-2",
+        },
+    }
+
+    source = GoogleDriveSource(settings, client=client)
+
+    first_page, next_token = source.list_media("drive-main")
+    assert next_token == "page-2"
+    assert len(first_page) == 1
+    info = first_page[0]
+    assert info.file_id == "g1"
+    assert info.drive_id == "drive-main"
+    assert info.name == "clip.jpg"
+    assert info.mime == "image/jpeg"
+    assert info.size == 2048
+    assert info.created_time == _iso("2026-01-01T00:00:00Z")
+    assert info.modified_time == _iso("2026-01-02T00:00:00Z")
+    assert info.revision == "7"
+    assert info.md5 == "abc123"
+    assert info.parent_path == "/Media"
+    assert info.trashed is False
+
+    second_page, next_token2 = source.list_media("drive-main", page_token="page-2")
+    assert next_token2 is None
+    assert second_page[0].file_id == "g2"
+    assert second_page[0].mime == "video/mp4"
+    assert second_page[0].revision == "3"
+
+    list_kwargs = client.file_list_calls[0]
+    assert list_kwargs["driveId"] == "drive-main"
+    assert list_kwargs["supportsAllDrives"] is True
+    assert list_kwargs["includeItemsFromAllDrives"] is True
+    assert "image/" in list_kwargs["q"] and "video/" in list_kwargs["q"]
+    assert "pageToken" not in list_kwargs
+    assert client.file_list_calls[1]["pageToken"] == "page-2"
+
+    changes, next_change_token = source.get_changes("drive-main", "start-1")
+    assert next_change_token == "start-2"
+    assert len(changes) == 4
+    assert changes[0].kind == "upsert"
+    assert changes[0].item is not None and changes[0].item.file_id == "g2"
+    assert changes[1] == DriveChange(kind="delete", item=None, file_id="gone")
+    assert changes[2] == DriveChange(kind="delete", item=None, file_id="trashed-file")
+    assert changes[3].kind == "upsert"
+    assert changes[3].item is not None and changes[3].item.file_id == "g3"
+
+    change_kwargs = client.change_list_calls[0]
+    assert change_kwargs["driveId"] == "drive-main"
+    assert change_kwargs["supportsAllDrives"] is True
+    assert change_kwargs["includeItemsFromAllDrives"] is True
+    assert change_kwargs["includeRemoved"] is True
+    assert client.change_list_calls[1]["pageToken"] == "change-page-2"
+
+    assert source.get_start_page_token("drive-main") == "start-1"
+    start_kwargs = client.start_token_calls[-1]
+    assert start_kwargs["supportsAllDrives"] is True
+    assert start_kwargs["driveId"] == "drive-main"
+
+
+def test_google_drive_download_streams_without_temp_files(
+    settings: Settings, monkeypatch, tmp_path: Path
+) -> None:
+    client = _FakeGoogleClient()
+    source = GoogleDriveSource(settings, client=client)
+
+    class FakeDownloader:
+        def __init__(self, fd, request, chunksize=None) -> None:
+            self.fd = fd
+            self.request = request
+            self.chunksize = chunksize
+            self.chunks = [b"abc", b"def", b"ghi"]
+            self.index = 0
+
+        def next_chunk(self):
+            if self.index >= len(self.chunks):
+                return None, True
+            chunk = self.chunks[self.index]
+            self.index += 1
+            self.fd.write(chunk)
+            return None, self.index == len(self.chunks)
+
+    monkeypatch.setattr(
+        "app.drive.google._import_media_downloader", lambda: FakeDownloader
+    )
+    stream = source.download("file-1")
+    assert isinstance(stream, _GoogleDownloadStream)
+    assert client.media_calls == [{"fileId": "file-1", "supportsAllDrives": True}]
+    assert stream.read(4) == b"abcd"
+    tail = stream.read()
+    assert tail == b"efghi"
+    assert stream.read(10) == b""
+    stream.close()
+    assert not any(p.exists() for p in tmp_path.iterdir())

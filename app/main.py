@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,8 +13,23 @@ from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.config import get_settings
 from app.db import get_session
+from app.drive.loop import DriveSyncLoop, drive_sync_should_autostart
 
-app = FastAPI(title="Google Drive DAM")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    drive_loop = DriveSyncLoop(settings)
+    app.state.drive_loop = drive_loop
+    if drive_sync_should_autostart(settings):
+        drive_loop.start()
+    try:
+        yield
+    finally:
+        drive_loop.stop()
+
+
+app = FastAPI(title="Google Drive DAM", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(admin_router)
 

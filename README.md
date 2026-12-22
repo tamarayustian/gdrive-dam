@@ -57,6 +57,9 @@ Apply migrations to the dev database:
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
 - `DRIVE_IDS` — watched Drive IDs, comma-separated or JSON list
 - `GOOGLE_SERVICE_ACCOUNT_FILE` — optional service-account JSON path
+- `GOOGLE_DRIVE_ACCESS_TOKEN` — optional read-only OAuth access token fallback
+- `DRIVE_POLL_SECONDS` — automatic Drive polling cadence (default `300`)
+- `DRIVE_SYNC_ENABLED` — set `false` to disable background polling
 - `BURST_SHARED_TOKEN`, `SESSION_SECRET` — required in deployment
 - `MODEL_EMBEDDING_ID`, `MODEL_EMBEDDING_VERSION`, `MODEL_CAPTION_ID`,
   `MODEL_CAPTION_PROMPT_VERSION`, `MODEL_FACE_ID`, `MODEL_FACE_VERSION`,
