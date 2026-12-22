@@ -6,12 +6,14 @@ State model for ``drive_items.status`` (constrained by the schema):
   ``failed``.
 - ``ready`` / ``failed``: owned by the indexing pipeline.
 - ``deleted``: file is missing, trashed, removed or no longer media; the row is
-  kept for history and derived data is hidden because it is no longer ``ready``.
+  kept for history and derived rows/embedding are removed.
 - ``active`` / ``trashed``: legacy schema states accepted on existing rows.
 
-Sync never downloads or persists original bytes. For a changed revision the
-old derived rows are left in place (hidden by ``status='indexing'``) so Task 5
-can delete/replace them atomically on reprocess.
+Sync never downloads or persists original bytes. On a changed revision or
+deletion/trash, stale derived ``auto_annotations``, ``face_observations`` and
+``media_artifacts`` rows plus item embeddings/versions are removed immediately
+so no stale derived content remains searchable. Task 5 recreates derived data
+on reprocess; the artifact store owns any on-disk derived files.
 """
 
 from __future__ import annotations
@@ -22,18 +24,27 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.drive.base import DriveChange, DriveItemInfo, DriveSource
+from app.drive.base import (
+    DriveChange,
+    DriveItemInfo,
+    DriveSource,
+    DriveTokenExpired,
+    is_token_expired_error,
+)
 from app.models import (
+    AutoAnnotation,
     DriveItem,
     DriveItemStatus,
     DriveSyncState,
+    FaceObservation,
     Job,
     JobStatus,
+    MediaArtifact,
     utcnow,
 )
 
@@ -236,10 +247,25 @@ class SyncService:
         if old is not None:
             ctx.pending_keys.discard(old[1])
 
+    def _purge_derived(self, item: DriveItem) -> None:
+        """Delete stale derived rows for an item inside the current transaction."""
+        if item.id is None:
+            return
+        for model in (AutoAnnotation, FaceObservation, MediaArtifact):
+            self.db.execute(delete(model).where(model.item_id == item.id))
+        item.visual_embedding = None
+        item.model_versions_json = None
+        item.indexed_at = None
+        item.last_error = None
+
+    def _mark_item_deleted(self, item: DriveItem) -> None:
+        self._purge_derived(item)
+        item.status = DriveItemStatus.deleted.value
+
     def _mark_deleted(self, ctx: _SyncContext, file_id: str) -> None:
         item = self._get_item(ctx, file_id)
-        if item is not None and item.status != DriveItemStatus.deleted.value:
-            item.status = DriveItemStatus.deleted.value
+        if item is not None:
+            self._mark_item_deleted(item)
         self._cancel_pending(ctx, file_id)
 
     def _process_media(
@@ -298,35 +324,19 @@ class SyncService:
             item.media_type = media_type
 
             if old_status == DriveItemStatus.deleted.value:
-                # File reappeared (or was restored from trash) after deletion.
-                existing_job = None
-                if self._job_exists(ctx, dedupe_key):
-                    existing_job = self.db.scalar(
-                        select(Job).where(Job.dedupe_key == dedupe_key)
-                    )
-                if existing_job is not None:
-                    if existing_job.status == JobStatus.succeeded.value:
-                        item.status = DriveItemStatus.ready.value
-                    elif existing_job.status == JobStatus.failed.value:
-                        item.status = DriveItemStatus.failed.value
-                    else:
-                        item.status = DriveItemStatus.indexing.value
-                    need_enqueue = False
-                else:
-                    item.status = DriveItemStatus.indexing.value
-                    item.last_error = None
-                    need_enqueue = True
+                # File reappeared after deletion; prior derived rows were purged.
+                item.status = DriveItemStatus.indexing.value
+                item.last_error = None
+                need_enqueue = True
             elif old_revision == revision:
                 # Same revision already known (indexed, queued, failed, ...):
                 # refresh metadata only, never duplicate a job.
                 need_enqueue = False
             else:
-                # New revision: deactivate old derived view until Task 5
-                # reprocesses and replaces derived artifacts/rows.
+                # New revision: remove stale derived rows/embedding immediately
+                # so old content is never searchable; Task 5 recreates them.
+                self._purge_derived(item)
                 item.status = DriveItemStatus.indexing.value
-                item.indexed_at = None
-                item.last_error = None
-                item.visual_embedding = None
                 need_enqueue = True
 
         if need_enqueue:
@@ -347,7 +357,7 @@ class SyncService:
         ).all()
         for row in rows:
             if row.drive_file_id not in seen_file_ids:
-                row.status = DriveItemStatus.deleted.value
+                self._mark_item_deleted(row)
                 self._cancel_pending(ctx, row.drive_file_id)
 
     def _flush_pending(self, ctx: _SyncContext) -> int:
@@ -444,9 +454,27 @@ class SyncService:
                 )
 
             start_token = state.page_token
-            changes, next_token = self.source.get_changes(
-                drive_id, start_token
-            )
+            try:
+                changes, next_token = self.source.get_changes(
+                    drive_id, start_token
+                )
+            except Exception as exc:
+                if not (
+                    isinstance(exc, DriveTokenExpired)
+                    or is_token_expired_error(exc)
+                ):
+                    raise
+                logger.warning(
+                    "Drive page token expired for %s; resetting and running full scan",
+                    drive_id,
+                )
+                # Persist the reset first so a failed full scan still leaves the
+                # drive scheduled for a fresh full scan rather than retrying the
+                # same expired delta token forever.
+                state.page_token = None
+                state.last_full_scan_at = None
+                self.db.commit()
+                return self.full_scan(drive_id)
             scanned = len(changes)
             for change in changes:
                 file_id = change.file_id

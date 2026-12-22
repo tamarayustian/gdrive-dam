@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.config import Settings, get_settings
-from app.drive.base import DriveChange, DriveItemInfo
+from app.drive.base import DriveChange, DriveItemInfo, DriveTokenExpired
 from app.drive.google import (
     DriveConfigurationError,
     GoogleDriveSource,
@@ -33,7 +33,9 @@ from app.models import (
     AutoAnnotation,
     DriveItem,
     DriveSyncState,
+    FaceObservation,
     Job,
+    MediaArtifact,
 )
 
 # ---------------------------------------------------------------------------
@@ -112,6 +114,7 @@ class FakeDriveSource:
         self.start_token_calls: list[str] = []
         self.fail_list_drives: set[str] = set()
         self.fail_changes_drives: set[str] = set()
+        self.expire_changes_drives: set[str] = set()
         self.fail_start_token_drives: set[str] = set()
         self.fail_list_after_page: dict[str, int] = {}
 
@@ -166,6 +169,9 @@ class FakeDriveSource:
     def get_changes(
         self, drive_id: str, start_page_token: str
     ) -> tuple[list[DriveChange], str | None]:
+        if drive_id in self.expire_changes_drives:
+            self.expire_changes_drives.discard(drive_id)
+            raise DriveTokenExpired(f"page token expired for {drive_id}")
         if drive_id in self.fail_changes_drives:
             raise RuntimeError(f"changes failed for {drive_id}")
         self._ensure(drive_id)
@@ -247,6 +253,61 @@ def _items(db_session) -> dict[str, DriveItem]:
     }
 
 
+def _seed_derived(db_session, item: DriveItem) -> None:
+    """Attach searchable derived rows + embedding to simulate a ready item."""
+    item.status = "ready"
+    item.indexed_at = _iso()
+    item.visual_embedding = [0.1] * 512
+    item.model_versions_json = {"embedding": "1"}
+    db_session.add_all(
+        [
+            AutoAnnotation(
+                item_id=item.id,
+                description="old caption",
+                embedding=[0.1] * 512,
+                model="fake",
+                prompt_version="1",
+            ),
+            FaceObservation(
+                item_id=item.id,
+                bbox_json={"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+                det_score=0.99,
+                embedding=[0.2] * 512,
+                model="fake-face",
+            ),
+            MediaArtifact(
+                item_id=item.id,
+                kind="thumbnail",
+                path=f"{item.id}/thumbnail.jpg",
+                width=480,
+                height=320,
+            ),
+        ]
+    )
+    db_session.commit()
+
+
+def _derived_counts(db_session, item_id) -> dict[str, int]:
+    db_session.expire_all()
+    return {
+        "annotations": len(
+            db_session.scalars(
+                select(AutoAnnotation).where(AutoAnnotation.item_id == item_id)
+            ).all()
+        ),
+        "observations": len(
+            db_session.scalars(
+                select(FaceObservation).where(FaceObservation.item_id == item_id)
+            ).all()
+        ),
+        "artifacts": len(
+            db_session.scalars(
+                select(MediaArtifact).where(MediaArtifact.item_id == item_id)
+            ).all()
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # full_scan
 # ---------------------------------------------------------------------------
@@ -311,19 +372,7 @@ def test_full_scan_enqueues_only_media_and_dedupes(
 
     # Simulate the pipeline having completed indexing, then a new revision.
     f1_row = _items(db_session)["f1"]
-    f1_row.status = "ready"
-    f1_row.indexed_at = _iso()
-    f1_row.visual_embedding = [0.1] * 512
-    db_session.add(
-        AutoAnnotation(
-            item_id=f1_row.id,
-            description="old caption",
-            embedding=[0.1] * 512,
-            model="fake",
-            prompt_version="1",
-        )
-    )
-    db_session.commit()
+    _seed_derived(db_session, f1_row)
     fake_source.add(jpg("f1", rev="2"))
 
     stats3 = service.full_scan("drive-main")
@@ -339,11 +388,13 @@ def test_full_scan_enqueues_only_media_and_dedupes(
     assert f1.status == "indexing"
     assert f1.indexed_at is None
     assert f1.visual_embedding is None
-    # Old derived annotation rows stay for Task 5 to replace/delete; they are
-    # deactivated because the item is no longer `ready`.
-    assert db_session.scalar(
-        select(AutoAnnotation).where(AutoAnnotation.item_id == f1.id)
-    ) is not None
+    assert f1.model_versions_json is None
+    # Stale derived rows are removed immediately on revision change.
+    assert _derived_counts(db_session, f1.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
 
 
 def test_full_scan_accepts_video_and_paginates(
@@ -381,6 +432,11 @@ def test_full_scan_soft_deletes_missing_and_trashed_and_restores(
     first = service.full_scan("drive-main")
     assert (first.scanned, first.enqueued) == (2, 2)
     assert len(queue.jobs) == 2
+    items_after_first = _items(db_session)
+    _seed_derived(db_session, items_after_first["f1"])
+    _seed_derived(db_session, items_after_first["f2"])
+    f1_id = items_after_first["f1"].id
+    f2_id = items_after_first["f2"].id
 
     # f1 disappears from the drive; f2 is now trashed and returned in listing.
     fake_source.remove_without_change("drive-main", "f1")
@@ -393,6 +449,20 @@ def test_full_scan_soft_deletes_missing_and_trashed_and_restores(
     assert set(items) == {"f1", "f2"}
     assert items["f1"].status == "deleted"
     assert items["f2"].status == "deleted"
+    for deleted in (items["f1"], items["f2"]):
+        assert deleted.visual_embedding is None
+        assert deleted.model_versions_json is None
+        assert deleted.indexed_at is None
+    assert _derived_counts(db_session, f1_id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
+    assert _derived_counts(db_session, f2_id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
 
     # A new revision reappears after deletion: restore and enqueue.
     fake_source.add(jpg("f2", rev="2"))
@@ -456,6 +526,11 @@ def test_delta_upsert_modify_delete_and_ignores_non_media(
     assert len(queue.jobs) == 2
     state_before = _get_state(db_session)
     full_scan_at = state_before.last_full_scan_at
+    initial_items = _items(db_session)
+    _seed_derived(db_session, initial_items["f1"])
+    _seed_derived(db_session, initial_items["gone"])
+    f1_id = initial_items["f1"].id
+    gone_id = initial_items["gone"].id
 
     fake_source.upload(jpg("new", rev="1"))
     fake_source.upload(jpg("f1", rev="2"))
@@ -477,8 +552,18 @@ def test_delta_upsert_modify_delete_and_ignores_non_media(
     assert items["new"].media_type == "photo"
     assert items["f1"].status == "indexing"
     assert items["f1"].revision == "2"
+    assert items["f1"].visual_embedding is None
+    assert items["f1"].model_versions_json is None
+    assert items["f1"].indexed_at is None
     assert items["gone"].status == "deleted"
+    assert items["gone"].visual_embedding is None
     assert "doc-new" not in items
+    for item_id in (f1_id, gone_id):
+        assert _derived_counts(db_session, item_id) == {
+            "annotations": 0,
+            "observations": 0,
+            "artifacts": 0,
+        }
 
     state = _get_state(db_session)
     assert state is not None
@@ -487,6 +572,8 @@ def test_delta_upsert_modify_delete_and_ignores_non_media(
     assert state.last_sync_at >= state_before.last_sync_at
 
     # Trashed upserts from the change feed soft-delete too, and cancel pending.
+    new_item = _items(db_session)["new"]
+    _seed_derived(db_session, new_item)
     fake_source.upload(trashed(jpg("new", rev="2")))
     stats2 = service.sync_delta("drive-main")
     assert stats2.scanned == 1
@@ -495,6 +582,12 @@ def test_delta_upsert_modify_delete_and_ignores_non_media(
     assert len(queue.jobs) == 4
     items = _items(db_session)
     assert items["new"].status == "deleted"
+    assert items["new"].visual_embedding is None
+    assert _derived_counts(db_session, new_item.id) == {
+        "annotations": 0,
+        "observations": 0,
+        "artifacts": 0,
+    }
 
 
 def test_delta_non_media_only_and_deduped_same_revision(
@@ -581,6 +674,113 @@ def test_delta_pagination_token_is_persisted(
     state = _get_state(db_session)
     assert state is not None
     assert state.page_token == "change:1"
+
+
+def test_delta_expired_token_resets_state_and_runs_full_scan(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    service = SyncService(db_session, fake_source, queue)
+    initial = service.full_scan("drive-main")
+    assert initial.enqueued == 1
+    state_before = _get_state(db_session)
+    assert state_before is not None
+    old_token = state_before.page_token
+    old_full_scan = state_before.last_full_scan_at
+
+    # A new upload happened while the stored page token became invalid.
+    fake_source.upload(jpg("f2", rev="1"))
+    fake_source.expire_changes_drives.add("drive-main")
+
+    stats = service.sync_delta("drive-main")
+    assert stats.scanned == 2
+    assert stats.enqueued == 1
+    assert stats.skipped == 1
+    assert stats.next_page_token == "change:1"
+    assert len(queue.jobs) == 2
+    assert queue.jobs[-1].dedupe_key == "index_media:f2:1"
+
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token != old_token
+    assert state.page_token == "change:1"
+    assert state.last_full_scan_at is not None
+    assert state.last_full_scan_at >= old_full_scan
+    items = _items(db_session)
+    assert items["f1"].status == "indexing"
+    assert items["f2"].status == "indexing"
+
+    # The next delta continues from the fresh token (no retry loop).
+    fake_source.upload(jpg("f3", rev="1"))
+    stats2 = service.sync_delta("drive-main")
+    assert stats2.enqueued == 1
+    assert stats2.next_page_token == "change:2"
+    assert len(queue.jobs) == 3
+    assert _get_state(db_session).page_token == "change:2"
+
+
+def test_run_poll_step_token_expiry_full_scan_failure_keeps_reset_state(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue, settings: Settings
+) -> None:
+    settings.drive_ids = ["drive-main"]
+    fake_source.add(jpg("f1", rev="1"))
+    service = SyncService(db_session, fake_source, queue, settings=settings)
+    first = service.run_poll_step()
+    assert first["drive-main"].enqueued == 1
+    state = _get_state(db_session)
+    assert state is not None and state.page_token == "change:0"
+
+    # Delta expires and fallback full scan fails transiently.
+    fake_source.upload(jpg("f2", rev="1"))
+    fake_source.expire_changes_drives.add("drive-main")
+    fake_source.fail_list_drives.add("drive-main")
+    second = service.run_poll_step()
+    assert second["drive-main"] == SyncStats(0, 0, 0, None)
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token is None
+    assert state.last_full_scan_at is None
+
+    # Next poll selects full scan (not the expired token) and recovers.
+    fake_source.fail_list_drives.clear()
+    third = service.run_poll_step()
+    assert third["drive-main"].enqueued == 1
+    state = _get_state(db_session)
+    assert state is not None
+    assert state.page_token == "change:1"
+    assert state.last_full_scan_at is not None
+    assert _items(db_session)["f2"].status == "indexing"
+
+
+def test_delta_queue_failure_rolls_back_derived_cleanup(
+    db_session, fake_source: FakeDriveSource, queue: FakeQueue
+) -> None:
+    fake_source.add(jpg("f1", rev="1"))
+    service = SyncService(db_session, fake_source, queue)
+    service.full_scan("drive-main")
+    f1 = _items(db_session)["f1"]
+    f1_id = f1.id
+    _seed_derived(db_session, f1)
+
+    fake_source.upload(jpg("f1", rev="2"))
+    queue.fail_next = True
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        service.sync_delta("drive-main")
+
+    state = _get_state(db_session)
+    assert state is not None and state.page_token == "change:0"
+    f1 = _items(db_session)["f1"]
+    assert f1.revision == "1"
+    assert f1.status == "ready"
+    assert f1.indexed_at is not None
+    assert f1.visual_embedding is not None
+    assert f1.model_versions_json == {"embedding": "1"}
+    assert _derived_counts(db_session, f1_id) == {
+        "annotations": 1,
+        "observations": 1,
+        "artifacts": 1,
+    }
+    assert len(queue.jobs) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -805,10 +1005,16 @@ def test_google_drive_source_lazy_constructor_without_credentials(
 
 
 class _FakeRequest:
-    def __init__(self, response: dict[str, Any]) -> None:
+    def __init__(
+        self, response: dict[str, Any] | None = None, *, error: Exception | None = None
+    ) -> None:
         self.response = response
+        self.error = error
 
     def execute(self) -> dict[str, Any]:
+        if self.error is not None:
+            raise self.error
+        assert self.response is not None
         return self.response
 
 
@@ -837,6 +1043,9 @@ class _FakeChangesResource:
     def list(self, **kwargs: Any) -> _FakeRequest:
         self.client.change_list_calls.append(kwargs)
         page = kwargs["pageToken"]
+        error = self.client.change_errors.get(page)
+        if error is not None:
+            return _FakeRequest(error=error)
         return _FakeRequest(self.client.change_pages[page])
 
     def getStartPageToken(self, **kwargs: Any) -> _FakeRequest:
@@ -848,6 +1057,7 @@ class _FakeGoogleClient:
     def __init__(self) -> None:
         self.file_pages: dict[str, dict[str, Any]] = {}
         self.change_pages: dict[str, dict[str, Any]] = {}
+        self.change_errors: dict[str, Exception] = {}
         self.parents: dict[str, dict[str, Any]] = {}
         self.start_token_value = "start-1"
         self.file_list_calls: list[dict[str, Any]] = []
@@ -973,6 +1183,28 @@ def test_google_drive_source_maps_list_changes_and_tokens(
     start_kwargs = client.start_token_calls[-1]
     assert start_kwargs["supportsAllDrives"] is True
     assert start_kwargs["driveId"] == "drive-main"
+
+
+def test_google_drive_source_maps_410_and_invalid_page_token_to_token_expired(
+    settings: Settings,
+) -> None:
+    class HttpErrorLike(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.resp = SimpleNamespace(status=status)
+
+    client = _FakeGoogleClient()
+    client.change_errors["expired"] = HttpErrorLike(410, "Gone")
+    client.change_errors["invalid"] = Exception("HttpError 400: Invalid page token")
+    client.change_errors["boom"] = RuntimeError("network down")
+    source = GoogleDriveSource(settings, client=client)
+
+    with pytest.raises(DriveTokenExpired, match="expired or invalid"):
+        source.get_changes("drive-main", "expired")
+    with pytest.raises(DriveTokenExpired, match="expired or invalid"):
+        source.get_changes("drive-main", "invalid")
+    with pytest.raises(RuntimeError, match="network down"):
+        source.get_changes("drive-main", "boom")
 
 
 def test_google_drive_download_streams_without_temp_files(

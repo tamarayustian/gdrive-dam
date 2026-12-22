@@ -7,6 +7,27 @@ from datetime import datetime
 from typing import BinaryIO, Literal, Protocol, runtime_checkable
 
 
+class DriveTokenExpired(RuntimeError):
+    """Raised when a Drive change-feed page token is expired/invalid (410)."""
+
+
+def is_token_expired_error(exc: Exception) -> bool:
+    """Best-effort detection of Drive 410/invalid page-token errors."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+    if str(status) == "410":
+        return True
+    text = str(exc).lower()
+    if "410" in text and ("gone" in text or "page token" in text):
+        return True
+    if "invalid_page_token" in text or "invalid page token" in text:
+        return True
+    return "page token" in text and (
+        "expired" in text or "invalid" in text or "no longer valid" in text
+    )
+
+
 @dataclass(frozen=True)
 class DriveItemInfo:
     """Normalized metadata for one Google Drive file.

@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from app.config import Settings
-from app.drive.base import DriveChange, DriveItemInfo
+from app.drive.base import (
+    DriveChange,
+    DriveItemInfo,
+    DriveTokenExpired,
+    is_token_expired_error,
+)
 
 DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 
@@ -386,7 +391,14 @@ class GoogleDriveSource:
                 "pageSize": 1000,
                 "fields": CHANGE_LIST_FIELDS,
             }
-            response = client.changes().list(**params).execute()
+            try:
+                response = client.changes().list(**params).execute()
+            except Exception as exc:
+                if is_token_expired_error(exc):
+                    raise DriveTokenExpired(
+                        f"Drive change page token expired or invalid for {drive_id}"
+                    ) from exc
+                raise
             if not isinstance(response, dict):
                 raise DriveResponseError(
                     "Drive changes.list returned an invalid response"
