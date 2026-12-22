@@ -20,8 +20,8 @@ from app.services.history import (
     HistoryPermissionError,
     HistoryValidationError,
     UndoConflict,
-    _view_for_event,
     list_history,
+    serialize_change_event,
     undo_change,
 )
 
@@ -97,9 +97,9 @@ def post_undo_change(
         db.rollback()
         raise
 
-    event_view = _view_for_event(compensating, actor, may_undo=False).as_dict()
+    event_view = serialize_change_event(db, compensating, actor, may_undo=False)
     original_view = (
-        _view_for_event(original, actor, may_undo=False).as_dict()
+        serialize_change_event(db, original, actor, may_undo=False)
         if original is not None
         else None
     )

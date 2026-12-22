@@ -405,6 +405,22 @@ def _view_for_event(
     )
 
 
+def serialize_change_event(
+    db: Session,
+    event: ChangeEvent,
+    viewer: User | None,
+    *,
+    may_undo: bool | None = None,
+) -> dict[str, Any]:
+    """Serialize a change event using the event's own actor and viewer flags."""
+    event_actor = db.get(User, event.actor_id) if event.actor_id else None
+    if may_undo is None:
+        may_undo = (
+            can_undo(viewer.role) if viewer is not None else False
+        )
+    return _view_for_event(event, event_actor, may_undo=may_undo).as_dict()
+
+
 def list_history(
     db: Session,
     actor: User,
@@ -461,13 +477,18 @@ def _tag_key_token(snapshot: dict[str, Any]) -> str:
     return f"tag_key:{item_id}:{kind}:label:{snapshot.get('label')}"
 
 
-def _tag_snapshot_tokens(tokens: set[str], snapshot: Any) -> None:
+def _tag_snapshot_tokens(
+    tokens: set[str],
+    snapshot: Any,
+    *,
+    include_entity: bool = False,
+) -> None:
     if not isinstance(snapshot, dict):
         return
     if snapshot.get("id"):
         tokens.add(f"tag_id:{snapshot['id']}")
     tokens.add(_tag_key_token(snapshot))
-    if snapshot.get("entity_id"):
+    if include_entity and snapshot.get("entity_id"):
         tokens.add(f"entity:{snapshot['entity_id']}")
 
 
@@ -510,10 +531,12 @@ def _mapping_snapshot_tokens(tokens: set[str], snapshot: Any) -> None:
         if member.get("observation_id"):
             tokens.add(f"observation:{member['observation_id']}")
     for tag in snapshot.get("item_tags", []) or []:
-        _tag_snapshot_tokens(tokens, tag)
+        _tag_snapshot_tokens(tokens, tag, include_entity=True)
 
 
-def _event_tokens(event: ChangeEvent) -> set[str]:
+def _event_tokens(
+    event: ChangeEvent, *, include_tag_entity_tokens: bool = False
+) -> set[str]:
     tokens: set[str] = set()
     context = event.scope_json if isinstance(event.scope_json, dict) else {}
     payload = context.get("payload")
@@ -523,12 +546,22 @@ def _event_tokens(event: ChangeEvent) -> set[str]:
     if event.scope == ChangeScope.tags.value:
         for key in ("added", "removed"):
             for entry in payload.get(key, []) or []:
-                _tag_snapshot_tokens(tokens, entry)
+                _tag_snapshot_tokens(
+                    tokens, entry, include_entity=include_tag_entity_tokens
+                )
         for update in payload.get("updated", []) or []:
             if not isinstance(update, dict):
                 continue
-            _tag_snapshot_tokens(tokens, update.get("before"))
-            _tag_snapshot_tokens(tokens, update.get("after"))
+            _tag_snapshot_tokens(
+                tokens,
+                update.get("before"),
+                include_entity=include_tag_entity_tokens,
+            )
+            _tag_snapshot_tokens(
+                tokens,
+                update.get("after"),
+                include_entity=include_tag_entity_tokens,
+            )
         return tokens
 
     # master_mapping: derive target identifiers from both snapshots and payload.
@@ -581,10 +614,20 @@ def _check_no_later_conflicts(db: Session, original: ChangeEvent) -> None:
     original_tokens = _event_tokens(original)
     if not original_tokens:
         return
+    expand_later_tag_entities = (
+        original.scope == ChangeScope.master_mapping.value
+    )
     blocking_ids: list[str] = []
     conflicts: list[dict[str, Any]] = []
     for later in _later_changes(db, original):
-        overlap = original_tokens & _event_tokens(later)
+        later_tokens = _event_tokens(
+            later,
+            include_tag_entity_tokens=(
+                expand_later_tag_entities
+                and later.scope == ChangeScope.tags.value
+            ),
+        )
+        overlap = original_tokens & later_tokens
         if not overlap:
             continue
         blocking_ids.append(str(later.id))
@@ -1947,6 +1990,8 @@ def undo_change(
                 payload = {
                     "undo_of_id": str(original.id),
                     "original_action": original.action_type,
+                    "original_payload": orig_payload,
+                    "original_targets": targets,
                 }
             compensating = _record_compensating_event(
                 db,
@@ -2001,5 +2046,6 @@ __all__ = [
     "UndoConflict",
     "list_history",
     "record_change",
+    "serialize_change_event",
     "undo_change",
 ]

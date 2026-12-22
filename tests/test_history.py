@@ -1538,3 +1538,112 @@ def test_record_change_rejects_non_json_snapshots_and_unsupported_scopes(
             after={},
             targets=[],
         )
+
+
+def test_undo_entity_tag_action_not_blocked_by_later_tag_of_same_entity_other_item(
+    db_session: Session, team_user: User
+) -> None:
+    alice = make_entity(db_session, "person", "Alice")
+    item1 = make_item(db_session, name="one.jpg")
+    item2 = make_item(db_session, name="two.jpg")
+    c1 = apply_tags(
+        db_session,
+        team_user,
+        [item1.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )[0]
+    c2 = apply_tags(
+        db_session,
+        team_user,
+        [item2.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )[0]
+
+    compensating = undo_change(db_session, team_user, c1.id)
+    db_session.flush()
+
+    assert ("person", "Alice", str(alice.id)) not in keys_for_item(
+        db_session, item1
+    )
+    assert ("person", "Alice", str(alice.id)) in keys_for_item(db_session, item2)
+    db_session.refresh(c1)
+    assert c1.undone_by_id == compensating.id
+    db_session.refresh(c2)
+    assert c2.undone_by_id is None
+
+
+def test_undo_entity_tag_exact_same_item_key_conflict_still_blocks(
+    db_session: Session, team_user: User
+) -> None:
+    alice = make_entity(db_session, "person", "Alice")
+    item = make_item(db_session)
+    c1 = apply_tags(
+        db_session,
+        team_user,
+        [item.id],
+        add=[TagOp(kind="person", entity_id=alice.id)],
+        remove=[],
+    )[0]
+    c2 = apply_tags(
+        db_session,
+        team_user,
+        [item.id],
+        add=[],
+        remove=[TagOp(kind="person", entity_id=alice.id)],
+    )[0]
+
+    events_before = len(change_events(db_session))
+    tags_before = keys_for_item(db_session, item)
+    with pytest.raises(UndoConflict) as exc:
+        undo_change(db_session, team_user, c1.id)
+    assert str(c2.id) in exc.value.blocking_change_ids
+    db_session.refresh(c1)
+    assert c1.undone_by_id is None
+    assert len(change_events(db_session)) == events_before
+    assert keys_for_item(db_session, item) == tags_before
+
+
+def test_history_api_undo_response_attributes_original_actor_and_undoer(
+    client: TestClient,
+    login_as: Any,
+    db_session: Session,
+) -> None:
+    team = login_as("team_member")
+    item = make_item(db_session)
+    original = apply_tags(
+        db_session,
+        team.user,
+        [item.id],
+        add=[TagOp(kind="event", label="Actor Check")],
+        remove=[],
+    )[0]
+    db_session.commit()
+
+    leader = login_as("leader")
+    response = client.post(
+        f"/api/history/{original.id}/undo", headers=leader.csrf_headers
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    original_actor = body["original_event"]["actor"]
+    assert body["original_event"]["actor_id"] == str(team.user.id)
+    assert original_actor["id"] == str(team.user.id)
+    assert original_actor["display_name"] == team.user.display_name
+    assert original_actor["email"] == team.user.email
+    assert original_actor["role"] == "team_member"
+
+    comp_actor = body["event"]["actor"]
+    assert body["event"]["actor_id"] == str(leader.user.id)
+    assert comp_actor["id"] == str(leader.user.id)
+    assert comp_actor["display_name"] == leader.user.display_name
+    assert comp_actor["email"] == leader.user.email
+    assert comp_actor["role"] == "leader"
+
+    # GET /api/history agrees on the original event actor attribution.
+    listed = client.get("/api/history", params={"per_page": 100})
+    assert listed.status_code == 200
+    by_id = {entry["id"]: entry for entry in listed.json()["events"]}
+    assert by_id[str(original.id)]["actor"]["id"] == str(team.user.id)
+    assert by_id[str(original.id)]["actor"]["email"] == team.user.email
