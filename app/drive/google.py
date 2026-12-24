@@ -7,7 +7,10 @@ credentials or network access. No Drive write APIs are used.
 
 from __future__ import annotations
 
+import base64
 import io
+import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -36,6 +39,10 @@ MEDIA_QUERY = (
     "trashed = false and "
     "(mimeType contains 'image/' or mimeType contains 'video/')"
 )
+FOLDER_MIME = "application/vnd.google-apps.folder"
+MEDIA_MIME_PREFIXES = ("image/", "video/")
+_FOLDER_STATE_VERSION = 1
+_FOLDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class DriveConfigurationError(RuntimeError):
@@ -44,6 +51,62 @@ class DriveConfigurationError(RuntimeError):
 
 class DriveResponseError(RuntimeError):
     """Raised when the Drive API returns an unusable response."""
+
+
+def _valid_folder_descriptor(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    folder_id = value.get("id")
+    path = value.get("path")
+    path_ids = value.get("path_ids")
+    if not isinstance(folder_id, str) or not folder_id:
+        return False
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    if (
+        not isinstance(path_ids, list)
+        or not path_ids
+        or not all(isinstance(item, str) and item for item in path_ids)
+    ):
+        return False
+    return folder_id in path_ids
+
+
+def _encode_folder_state(state: dict[str, Any]) -> str:
+    payload = json.dumps(
+        state, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_folder_state(token: str, drive_id: str) -> dict[str, Any]:
+    if not isinstance(token, str) or not token or not _FOLDER_TOKEN_RE.fullmatch(token):
+        raise DriveResponseError("Invalid Drive folder pagination token")
+    try:
+        padding = "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode((token + padding).encode("ascii"))
+        state = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise DriveResponseError("Invalid Drive folder pagination token") from exc
+    if (
+        not isinstance(state, dict)
+        or state.get("v") != _FOLDER_STATE_VERSION
+        or state.get("drive_id") != drive_id
+    ):
+        raise DriveResponseError("Invalid Drive folder pagination token")
+    pending = state.get("pending")
+    current = state.get("current")
+    if not isinstance(pending, list) or not all(
+        _valid_folder_descriptor(folder) for folder in pending
+    ):
+        raise DriveResponseError("Invalid Drive folder pagination token")
+    if current is not None:
+        if not _valid_folder_descriptor(current):
+            raise DriveResponseError("Invalid Drive folder pagination token")
+        page_token = current.get("page_token")
+        if page_token is not None and not isinstance(page_token, str):
+            raise DriveResponseError("Invalid Drive folder pagination token")
+    return state
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -180,6 +243,12 @@ class GoogleDriveSource:
         self._client = client
         self._credentials = credentials
         self._parent_cache: dict[str, dict[str, Any]] = {}
+        self._folder_meta_cache: dict[str, dict[str, Any]] = {}
+        self._folder_roots_cache: dict[str, list[dict[str, Any]]] = {}
+
+    @property
+    def folder_scoped(self) -> bool:
+        return bool(getattr(self._settings, "drive_folder_ids", None))
 
     # Client / auth --------------------------------------------------------
 
@@ -289,6 +358,74 @@ class GoogleDriveSource:
         names.reverse()
         return "/" + "/".join(names)
 
+    def _fetch_folder_meta(self, folder_id: str) -> dict[str, Any]:
+        cached = self._folder_meta_cache.get(folder_id)
+        if cached is not None:
+            return cached
+        client = self._ensure_client()
+        try:
+            meta = (
+                client.files()
+                .get(
+                    fileId=folder_id,
+                    fields="id,name,mimeType,driveId,trashed",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+        except Exception as exc:
+            raise DriveResponseError(
+                f"Unable to read configured Drive folder {folder_id}: {exc}"
+            ) from exc
+        if not isinstance(meta, dict):
+            raise DriveResponseError(
+                f"Drive folder metadata for {folder_id} is invalid"
+            )
+        if bool(meta.get("trashed", False)):
+            raise DriveResponseError(
+                f"Configured Drive folder {folder_id} is trashed"
+            )
+        if str(meta.get("mimeType") or "") != FOLDER_MIME:
+            raise DriveResponseError(
+                f"Configured Drive ID {folder_id} is not a folder"
+            )
+        self._folder_meta_cache[folder_id] = meta
+        return meta
+
+    def _folder_roots_for_drive(self, drive_id: str) -> list[dict[str, Any]]:
+        cached = self._folder_roots_cache.get(drive_id)
+        if cached is not None:
+            return cached
+        folder_ids = list(
+            dict.fromkeys(getattr(self._settings, "drive_folder_ids", []) or [])
+        )
+        drive_ids = list(getattr(self._settings, "drive_ids", []) or [])
+        roots: list[dict[str, Any]] = []
+        for folder_id in folder_ids:
+            meta = self._fetch_folder_meta(folder_id)
+            meta_drive = meta.get("driveId")
+            if meta_drive is not None:
+                if str(meta_drive) != str(drive_id):
+                    continue
+            elif not (
+                len(drive_ids) == 1 and str(drive_ids[0]) == str(drive_id)
+            ):
+                continue
+            name = str(meta.get("name") or folder_id)
+            roots.append(
+                {
+                    "id": folder_id,
+                    "path": f"/{name}",
+                    "path_ids": [folder_id],
+                }
+            )
+        if not roots:
+            raise DriveResponseError(
+                f"No configured DRIVE_FOLDER_IDS belong to Drive {drive_id}"
+            )
+        self._folder_roots_cache[drive_id] = roots
+        return roots
+
     def _to_item_info(
         self, raw: dict[str, Any], drive_id: str, *, resolve_parent: bool = True
     ) -> DriveItemInfo:
@@ -350,6 +487,8 @@ class GoogleDriveSource:
     def list_media(
         self, drive_id: str, page_token: str | None = None
     ) -> tuple[list[DriveItemInfo], str | None]:
+        if self.folder_scoped:
+            return self._list_folder_media(drive_id, page_token)
         client = self._ensure_client()
         params: dict[str, Any] = {
             "q": MEDIA_QUERY,
@@ -373,6 +512,105 @@ class GoogleDriveSource:
         ]
         next_token = response.get("nextPageToken")
         return items, str(next_token) if next_token else None
+
+    def _list_folder_media(
+        self, drive_id: str, page_token: str | None
+    ) -> tuple[list[DriveItemInfo], str | None]:
+        client = self._ensure_client()
+        if page_token:
+            state = _decode_folder_state(page_token, drive_id)
+        else:
+            roots = self._folder_roots_for_drive(drive_id)
+            state = {
+                "v": _FOLDER_STATE_VERSION,
+                "drive_id": drive_id,
+                "pending": [
+                    {
+                        "id": root["id"],
+                        "path": root["path"],
+                        "path_ids": list(root["path_ids"]),
+                    }
+                    for root in reversed(roots)
+                ],
+                "current": None,
+            }
+
+        items: list[DriveItemInfo] = []
+        while True:
+            current = state.get("current")
+            if current is None:
+                if not state["pending"]:
+                    return items, None
+                folder = state["pending"].pop()
+                current = {
+                    "id": folder["id"],
+                    "path": folder["path"],
+                    "path_ids": list(folder["path_ids"]),
+                    "page_token": None,
+                }
+            params: dict[str, Any] = {
+                "q": f"'{current['id']}' in parents and trashed = false",
+                "corpora": "allDrives",
+                "includeItemsFromAllDrives": True,
+                "supportsAllDrives": True,
+                "pageSize": 1000,
+                "fields": FILE_LIST_FIELDS,
+            }
+            if current.get("page_token"):
+                params["pageToken"] = current["page_token"]
+            try:
+                response = client.files().list(**params).execute()
+            except Exception as exc:
+                raise DriveResponseError(
+                    f"Drive folder listing failed for {current['id']}: {exc}"
+                ) from exc
+            if not isinstance(response, dict):
+                raise DriveResponseError(
+                    "Drive folder files.list returned an invalid response"
+                )
+
+            child_descriptors: list[dict[str, Any]] = []
+            for raw in response.get("files") or []:
+                if not isinstance(raw, dict):
+                    continue
+                mime = str(raw.get("mimeType") or "")
+                if mime == FOLDER_MIME:
+                    child_id = raw.get("id")
+                    if not child_id:
+                        continue
+                    child_id = str(child_id)
+                    if child_id in current["path_ids"]:
+                        continue
+                    child_name = str(raw.get("name") or child_id)
+                    base = current["path"].rstrip("/")
+                    child_descriptors.append(
+                        {
+                            "id": child_id,
+                            "path": f"{base}/{child_name}" if base else f"/{child_name}",
+                            "path_ids": [*current["path_ids"], child_id],
+                        }
+                    )
+                    continue
+                if bool(raw.get("trashed", False)):
+                    continue
+                if not mime.lower().startswith(MEDIA_MIME_PREFIXES):
+                    continue
+                raw_with_path = dict(raw)
+                raw_with_path["parent_path"] = current["path"]
+                items.append(self._to_item_info(raw_with_path, drive_id))
+
+            if child_descriptors:
+                state["pending"].extend(reversed(child_descriptors))
+            next_page = response.get("nextPageToken")
+            if next_page:
+                current["page_token"] = str(next_page)
+                state["current"] = current
+                return items, _encode_folder_state(state)
+            state["current"] = None
+            if items:
+                if state["pending"]:
+                    return items, _encode_folder_state(state)
+                return items, None
 
     def get_changes(
         self, drive_id: str, start_page_token: str

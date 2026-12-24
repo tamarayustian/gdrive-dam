@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = DEFAULT_GOOGLE_REDIRECT_URI
     drive_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    drive_folder_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
     google_service_account_file: Path | None = None
     google_drive_access_token: str = ""
     drive_poll_seconds: int = 300
@@ -113,6 +114,37 @@ class Settings(BaseSettings):
                 return [str(item).strip() for item in parsed if str(item).strip()]
             return [part.strip() for part in raw.split(",") if part.strip()]
         return value
+
+    @field_validator("drive_folder_ids", mode="before")
+    @classmethod
+    def _parse_drive_folder_ids(cls, value: object) -> object:
+        if value is None:
+            return []
+        candidates: list[str]
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError(
+                        "drive_folder_ids must be a list or comma-separated string"
+                    )
+                candidates = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                candidates = [
+                    part.strip() for part in raw.split(",") if part.strip()
+                ]
+        elif isinstance(value, (list, tuple)):
+            candidates = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            return value
+        deduped: list[str] = []
+        for candidate in candidates:
+            if candidate not in deduped:
+                deduped.append(candidate)
+        return deduped
 
     @field_validator("google_service_account_file", "burst_scratch_root", mode="before")
     @classmethod

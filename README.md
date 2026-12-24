@@ -88,7 +88,14 @@ Apply migrations to the dev database:
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
   (empty/whitespace `GOOGLE_REDIRECT_URI` falls back to the localhost development
   callback, never an empty URL)
-- `DRIVE_IDS` — watched Drive IDs, comma-separated or JSON list
+- `DRIVE_IDS` — watched Drive IDs, comma-separated or JSON list (Shared Drive
+  IDs, normally `0A...`, not folder IDs)
+- `DRIVE_FOLDER_IDS` — optional watched folder roots (comma-separated or JSON
+  list); all descendant subfolders are included. Leave empty to watch the whole
+  Shared Drive via the change feed. When set, the app polls the recursive
+  folder tree (read-only), so a service account with Viewer access at the
+  folder level is sufficient; each watched Drive needs at least one matching
+  folder root.
 - `GOOGLE_SERVICE_ACCOUNT_FILE` — optional service-account JSON path; empty or
   whitespace means unset so the OAuth access-token fallback can be used
 - `GOOGLE_DRIVE_ACCESS_TOKEN` — optional read-only OAuth access token fallback

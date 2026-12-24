@@ -53,6 +53,22 @@ the HKD 150–300/month target, report the trade-off before full backfill.
 4. Shared Drive scope: the implementation uses `supportsAllDrives=true`,
    `includeItemsFromAllDrives=true`, `corpora=drive` and `driveId=...`.
    `DRIVE_IDS` must list Shared Drive IDs (comma-separated or JSON list).
+   Optional folder scoping: set `DRIVE_FOLDER_IDS` to one or more root folder
+   IDs (comma-separated or JSON list; find the value after `/folders/` in a
+   folder URL) and all descendant subfolders are watched recursively. Leave
+   `DRIVE_FOLDER_IDS` empty to watch the whole Shared Drive via the change
+   feed. When folder scoping is enabled:
+   - The app polls the recursive folder tree with read-only `files.list` calls
+     (`'<folderId>' in parents and trashed = false`, `corpora=allDrives`,
+     `supportsAllDrives=true`) instead of using the Shared Drive change feed.
+     New uploads appear within `DRIVE_POLL_SECONDS`, and moves out of the
+     watched tree are soft-deleted by the full scan.
+   - Folder-level **Viewer** access for the service account is sufficient;
+     Shared Drive membership is not required. If a configured folder is
+     missing, trashed, not a folder, or belongs to a different drive, sync
+     fails safely without soft-deleting the library.
+   - Each watched Shared Drive must have at least one configured folder root.
+     Do not put folder IDs in `DRIVE_IDS`.
 5. If Workspace policy prevents adding a service account to a Shared Drive
    (or admin requires user-owned access): use the OAuth read-only fallback.
    Create an OAuth client, obtain a read-only user token
@@ -253,11 +269,15 @@ used: models run locally on the rented burst host.
 
 - Drive sync is an in-process background loop started by the app lifespan only
   when `DRIVE_SYNC_ENABLED=true`, `DRIVE_IDS` is non-empty and a service-account
-  file or read-only access token is configured; it polls at `DRIVE_POLL_SECONDS`
-  and scans Shared Drive media and change feed. There is no manual/admin sync
-  trigger endpoint. Originals are never downloaded into persistent storage by
-  sync. Test runners force `DRIVE_SYNC_ENABLED=false` so local developer
-  credentials cannot autostart polling in TestClient lifespan.
+  file or read-only access token is configured; it polls at `DRIVE_POLL_SECONDS`.
+  With `DRIVE_FOLDER_IDS` unset it scans Shared Drive media and the change feed.
+  With `DRIVE_FOLDER_IDS` set it recursively polls the configured folder roots
+  and their subfolders (read-only `files.list`, no change feed required; a
+  folder-level Viewer service account works), and each poll is a full scan for
+  move/trash reconciliation. There is no manual/admin sync trigger endpoint.
+  Originals are never downloaded into persistent storage by sync. Test runners
+  force `DRIVE_SYNC_ENABLED=false` so local developer credentials cannot
+  autostart polling in TestClient lifespan.
 - Sync creates/updates `drive_items` and enqueues `index_media` jobs with
   payload `{drive_file_id, drive_id, revision}` and dedupe keys
   `index_media:{file_id}:{revision}` (reprocess uses `:reprocess:N`).

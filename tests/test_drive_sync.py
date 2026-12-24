@@ -19,6 +19,7 @@ from app.config import Settings, get_settings
 from app.drive.base import DriveChange, DriveItemInfo, DriveTokenExpired
 from app.drive.google import (
     DriveConfigurationError,
+    DriveResponseError,
     GoogleDriveSource,
     _GoogleDownloadStream,
 )
@@ -1856,3 +1857,286 @@ def test_google_drive_download_streams_without_temp_files(
     assert stream.read(10) == b""
     stream.close()
     assert not any(p.exists() for p in tmp_path.iterdir())
+
+
+class _FolderFilesResource:
+    def __init__(self, client: "_FolderFakeGoogleClient") -> None:
+        self.client = client
+
+    def list(self, **kwargs: Any) -> _FakeRequest:
+        self.client.file_list_calls.append(kwargs)
+        query = str(kwargs.get("q", ""))
+        try:
+            folder_id = query.split("'")[1]
+        except IndexError as exc:  # pragma: no cover - test helper guard
+            raise AssertionError(f"unexpected folder query: {query}") from exc
+        key = (folder_id, kwargs.get("pageToken"))
+        if key not in self.client.folder_pages:
+            raise AssertionError(f"unexpected folder list call: {key}")
+        return _FakeRequest(self.client.folder_pages[key])
+
+    def get(self, **kwargs: Any) -> _FakeRequest:
+        self.client.file_get_calls.append(kwargs)
+        file_id = kwargs["fileId"]
+        error = self.client.folder_errors.get(file_id)
+        if error is not None:
+            return _FakeRequest(error=error)
+        if file_id not in self.client.folder_meta:
+            raise AssertionError(f"unexpected folder metadata call: {file_id}")
+        return _FakeRequest(self.client.folder_meta[file_id])
+
+    def get_media(self, **kwargs: Any) -> Any:
+        self.client.media_calls.append(kwargs)
+        return f"media-request:{kwargs['fileId']}"
+
+
+class _FolderFakeGoogleClient:
+    def __init__(self) -> None:
+        self.folder_meta: dict[str, dict[str, Any]] = {}
+        self.folder_pages: dict[tuple[str, str | None], dict[str, Any]] = {}
+        self.folder_errors: dict[str, Exception] = {}
+        self.file_list_calls: list[dict[str, Any]] = []
+        self.file_get_calls: list[dict[str, Any]] = []
+        self.media_calls: list[dict[str, Any]] = []
+        self._files = _FolderFilesResource(self)
+
+    def files(self) -> _FolderFilesResource:
+        return self._files
+
+
+def _raw_media(
+    file_id: str,
+    name: str,
+    mime: str = "image/jpeg",
+    *,
+    version: str = "1",
+) -> dict[str, Any]:
+    return {
+        "id": file_id,
+        "name": name,
+        "mimeType": mime,
+        "size": "1024",
+        "createdTime": "2026-01-01T00:00:00Z",
+        "modifiedTime": "2026-01-02T00:00:00Z",
+        "version": version,
+        "md5Checksum": f"md5-{file_id}",
+        "parents": ["folder-root"],
+        "trashed": False,
+    }
+
+
+def test_google_drive_folder_scoped_list_media_traverses_subfolders(
+    settings: Settings,
+) -> None:
+    client = _FolderFakeGoogleClient()
+    client.folder_meta = {
+        "folder-root": {
+            "id": "folder-root",
+            "name": "Library",
+            "mimeType": "application/vnd.google-apps.folder",
+            "driveId": "drive-main",
+            "trashed": False,
+        },
+        "folder-sub": {
+            "id": "folder-sub",
+            "name": "2026",
+            "mimeType": "application/vnd.google-apps.folder",
+            "driveId": "drive-main",
+            "trashed": False,
+        },
+    }
+    child_folder = {
+        "id": "folder-sub",
+        "name": "2026",
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": ["folder-root"],
+        "driveId": "drive-main",
+        "trashed": False,
+    }
+    pdf = {
+        **_raw_media("doc-1", "notes.pdf", "application/pdf"),
+    }
+    client.folder_pages = {
+        ("folder-root", None): {
+            "files": [
+                child_folder,
+                _raw_media("a", "a.jpg"),
+                pdf,
+            ],
+            "nextPageToken": "root-2",
+        },
+        ("folder-root", "root-2"): {
+            "files": [_raw_media("d", "d.jpg")],
+        },
+        ("folder-sub", None): {
+            "files": [_raw_media("b", "b.mp4", "video/mp4")],
+            "nextPageToken": "sub-2",
+        },
+        ("folder-sub", "sub-2"): {
+            "files": [_raw_media("c", "c.jpg")],
+        },
+    }
+    scoped_settings = settings.model_copy(
+        update={"drive_ids": ["drive-main"], "drive_folder_ids": ["folder-root"]}
+    )
+    source = GoogleDriveSource(scoped_settings, client=client)
+    assert source.folder_scoped is True
+
+    collected: list[DriveItemInfo] = []
+    token: str | None = None
+    tokens: list[str] = []
+    while True:
+        page, token = source.list_media("drive-main", page_token=token)
+        collected.extend(page)
+        if token:
+            tokens.append(token)
+        if token is None:
+            break
+
+    assert [item.file_id for item in collected] == ["a", "d", "b", "c"]
+    assert [item.parent_path for item in collected] == [
+        "/Library",
+        "/Library",
+        "/Library/2026",
+        "/Library/2026",
+    ]
+    assert len(tokens) == 3
+    assert client.file_get_calls
+    root_get = client.file_get_calls[0]
+    assert root_get["fileId"] == "folder-root"
+    assert root_get["supportsAllDrives"] is True
+    assert "driveId" in root_get["fields"]
+
+    assert len(client.file_list_calls) == 4
+    queries = [call["q"] for call in client.file_list_calls]
+    assert queries == [
+        "'folder-root' in parents and trashed = false",
+        "'folder-root' in parents and trashed = false",
+        "'folder-sub' in parents and trashed = false",
+        "'folder-sub' in parents and trashed = false",
+    ]
+    assert [call.get("pageToken") for call in client.file_list_calls] == [
+        None,
+        "root-2",
+        None,
+        "sub-2",
+    ]
+    for call in client.file_list_calls:
+        assert call["corpora"] == "allDrives"
+        assert call["supportsAllDrives"] is True
+        assert call["includeItemsFromAllDrives"] is True
+        assert "driveId" not in call
+
+
+def test_google_drive_folder_scoped_rejects_foreign_or_missing_folder(
+    settings: Settings,
+) -> None:
+    client = _FolderFakeGoogleClient()
+    client.folder_meta["folder-root"] = {
+        "id": "folder-root",
+        "name": "Library",
+        "mimeType": "application/vnd.google-apps.folder",
+        "driveId": "other-drive",
+        "trashed": False,
+    }
+    scoped_settings = settings.model_copy(
+        update={"drive_ids": ["drive-main"], "drive_folder_ids": ["folder-root"]}
+    )
+    source = GoogleDriveSource(scoped_settings, client=client)
+    with pytest.raises(DriveResponseError):
+        source.list_media("drive-main")
+
+    client_missing = _FolderFakeGoogleClient()
+    client_missing.folder_errors["missing-folder"] = RuntimeError("404 not found")
+    missing_settings = settings.model_copy(
+        update={
+            "drive_ids": ["drive-main"],
+            "drive_folder_ids": ["missing-folder"],
+        }
+    )
+    missing_source = GoogleDriveSource(missing_settings, client=client_missing)
+    with pytest.raises(DriveResponseError):
+        missing_source.list_media("drive-main")
+
+
+def test_google_drive_folder_scoped_rejects_invalid_state_token(
+    settings: Settings,
+) -> None:
+    client = _FolderFakeGoogleClient()
+    client.folder_meta["folder-root"] = {
+        "id": "folder-root",
+        "name": "Library",
+        "mimeType": "application/vnd.google-apps.folder",
+        "driveId": "drive-main",
+        "trashed": False,
+    }
+    source = GoogleDriveSource(
+        settings.model_copy(update={"drive_folder_ids": ["folder-root"]}),
+        client=client,
+    )
+    with pytest.raises(DriveResponseError):
+        source.list_media("drive-main", page_token="not-a-valid-folder-token")
+
+
+def test_folder_scoped_sync_polls_full_tree_and_soft_deletes_missing(
+    db_session,
+    queue: FakeQueue,
+    settings: Settings,
+) -> None:
+    source = FakeDriveSource()
+    source.folder_scoped = True  # type: ignore[attr-defined]
+    source.add(jpg("f1"))
+    service = SyncService(
+        db_session,
+        source,
+        queue,
+        settings=settings,
+        drive_ids=["drive-main"],
+    )
+
+    first = service.run_poll_step()
+    assert first["drive-main"].scanned == 1
+    assert source.start_token_calls == []
+    assert source.change_calls == []
+    state = db_session.get(DriveSyncState, "drive-main")
+    assert state is not None
+    assert state.page_token is None
+    assert state.last_full_scan_at is not None
+
+    source.upload(jpg("f2"))
+    source.remove_without_change("drive-main", "f1")
+    second = service.run_poll_step()
+    assert second["drive-main"].scanned == 1
+    assert source.start_token_calls == []
+    assert source.change_calls == []
+    rows = _items(db_session)
+    assert rows["f1"].status == "deleted"
+    assert rows["f2"].status == "indexing"
+
+
+def test_folder_scoped_sync_delta_delegates_to_full_scan(
+    db_session,
+    queue: FakeQueue,
+    settings: Settings,
+) -> None:
+    source = FakeDriveSource()
+    source.folder_scoped = True  # type: ignore[attr-defined]
+    source.add(jpg("f1"))
+    service = SyncService(
+        db_session,
+        source,
+        queue,
+        settings=settings,
+        drive_ids=["drive-main"],
+    )
+
+    stats = service.sync_delta("drive-main")
+
+    assert stats.scanned == 1
+    assert source.start_token_calls == []
+    assert source.change_calls == []
+    state = db_session.get(DriveSyncState, "drive-main")
+    assert state is not None
+    assert state.page_token is None
+    assert state.last_full_scan_at is not None
+    assert _items(db_session)["f1"].status == "indexing"

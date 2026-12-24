@@ -190,6 +190,9 @@ class SyncService:
             return list(self.settings.drive_ids)
         return list(get_settings().drive_ids)
 
+    def _folder_scoped(self) -> bool:
+        return bool(getattr(self.source, "folder_scoped", False))
+
     # Item helpers ---------------------------------------------------------
 
     def _get_item(self, ctx: _SyncContext, file_id: str) -> DriveItem | None:
@@ -461,7 +464,10 @@ class SyncService:
         ctx = _SyncContext()
         scanned = 0
         try:
-            start_token = self.source.get_start_page_token(drive_id)
+            if self._folder_scoped():
+                start_token = None
+            else:
+                start_token = self.source.get_start_page_token(drive_id)
             token_value = str(start_token) if start_token is not None else None
             seen_media: set[str] = set()
             page_token: str | None = None
@@ -516,6 +522,8 @@ class SyncService:
         )
 
     def sync_delta(self, drive_id: str) -> SyncStats:
+        if self._folder_scoped():
+            return self.full_scan(drive_id)
         ctx = _SyncContext()
         try:
             state = self.db.get(DriveSyncState, drive_id)
@@ -600,7 +608,11 @@ class SyncService:
         for drive_id in self._configured_drive_ids():
             try:
                 state = self.db.get(DriveSyncState, drive_id)
-                if state is None or state.last_full_scan_at is None:
+                if (
+                    self._folder_scoped()
+                    or state is None
+                    or state.last_full_scan_at is None
+                ):
                     stats = self.full_scan(drive_id)
                 else:
                     stats = self.sync_delta(drive_id)

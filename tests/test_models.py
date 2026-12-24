@@ -562,6 +562,7 @@ def test_settings_defaults_and_env_parsing(monkeypatch: pytest.MonkeyPatch, tmp_
     assert defaults.face_cluster_similarity_threshold == 0.6
     assert defaults.face_cluster_min_score == 0.6
     assert defaults.face_cluster_min_bbox_fraction == 0.02
+    assert defaults.drive_folder_ids == []
     for attr in (
         "database_url",
         "derived_root",
@@ -593,6 +594,39 @@ def test_settings_defaults_and_env_parsing(monkeypatch: pytest.MonkeyPatch, tmp_
         assert loaded.thumbnail_max_px == 320
         assert loaded.session_secret == "env-secret"
         assert loaded.burst_shared_token == "env-burst"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_settings_drive_folder_ids_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    defaults = Settings(_env_file=None)
+    assert defaults.drive_folder_ids == []
+
+    comma = Settings(
+        _env_file=None,
+        drive_folder_ids=" folder-a, folder-b ,folder-a ",
+    )
+    assert comma.drive_folder_ids == ["folder-a", "folder-b"]
+
+    json_parsed = Settings(
+        _env_file=None,
+        drive_folder_ids='["folder-x", "folder-y", "folder-x"]',
+    )
+    assert json_parsed.drive_folder_ids == ["folder-x", "folder-y"]
+
+    monkeypatch.setenv("DRIVE_FOLDER_IDS", "folder-env-1,folder-env-2")
+    try:
+        get_settings.cache_clear()
+        loaded = get_settings()
+        assert loaded.drive_folder_ids == ["folder-env-1", "folder-env-2"]
+    finally:
+        get_settings.cache_clear()
+
+    monkeypatch.setenv("DRIVE_FOLDER_IDS", "   ")
+    try:
+        get_settings.cache_clear()
+        loaded = get_settings()
+        assert loaded.drive_folder_ids == []
     finally:
         get_settings.cache_clear()
 
